@@ -102,7 +102,7 @@ struct OptimizedPlan
     double anchor_time = -1.0;
     // Inflated grid inside the corridor box when the corridor obstacles were
     // extracted (diag.certified_check); see certified_diag.hpp.
-    std::shared_ptr<const scope_diag::CorridorSnapshot> corridor_snapshot;
+    std::shared_ptr<scope_diag::CorridorSnapshot> corridor_snapshot;
 
     void clear()
     {

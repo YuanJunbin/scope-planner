@@ -1505,6 +1505,10 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
         (length_per_piece_ > 0.0) ? length_per_piece_ : std::numeric_limits<double>::infinity();
     const gcopter::SetupOptions setup_options;
 
+    if (plan_out.corridor_snapshot)
+    {
+        plan_out.corridor_snapshot->corridor = corridor;
+    }
     const bool setup_ok = optimizer.setup(time_weight_,
                                           jerk_weight_,
                                           initial_pva,
@@ -1939,6 +1943,10 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     setup_options.seamAnchor.positionWeight = stitched_seam_pos_weight_;
     setup_options.seamAnchor.yawWeight = stitched_seam_yaw_weight_;
 
+    if (plan_out.corridor_snapshot)
+    {
+        plan_out.corridor_snapshot->corridor = corridor;
+    }
     const bool setup_ok = optimizer.setup(time_weight_,
                                           jerk_weight_,
                                           initial_pva,
@@ -2564,6 +2572,10 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
     setup_options.observationYawWeight = observation_hint.yaw_weight;
 
     auto stage_t = clock::now();
+    if (plan_out.corridor_snapshot)
+    {
+        plan_out.corridor_snapshot->corridor = corridor;
+    }
     const bool setup_ok = optimizer.setup(time_weight_,
                                           jerk_weight_,
                                           initial_pva,

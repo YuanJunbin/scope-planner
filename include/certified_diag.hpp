@@ -24,9 +24,13 @@
 // out is the startup escape's job.
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <vector>
+
+#include <Eigen/Core>
 #include <shared_mutex>
 
 #include <openvdb/openvdb.h>
@@ -44,7 +48,31 @@ struct CorridorSnapshot
     // obstacle set as their centre only, not their cube (traj_optimizer.cpp,
     // findDiagonalSideVoxelKeys).
     std::set<openvdb::Coord> center_only;
+    // Corridor polytopes handed to the optimizer, GCOPTER H-form: rows
+    // [a, b] with a.x + b <= 0 inside.
+    std::vector<Eigen::MatrixX4d> corridor;
 };
+
+// Signed distance of p outside the corridor: <= 0 if p lies in some polytope
+// (the most interior polytope wins), else the smallest outward violation.
+inline double corridorExcess(const std::vector<Eigen::MatrixX4d> &corridor, const Eigen::Vector3d &p)
+{
+    double best = std::numeric_limits<double>::infinity();
+    for (const auto &h : corridor)
+    {
+        double worst = -std::numeric_limits<double>::infinity();
+        for (int r = 0; r < h.rows(); ++r)
+        {
+            const double n = h.row(r).head<3>().norm();
+            if (n > 0.0)
+            {
+                worst = std::max(worst, (h.row(r).head<3>().dot(p) + h(r, 3)) / n);
+            }
+        }
+        best = std::min(best, worst);
+    }
+    return best;
+}
 
 // Copies the inflated grid inside bbox, holding the map's shared lock.
 inline std::shared_ptr<CorridorSnapshot> snapshotInflated(const VDBMap &map,
@@ -97,6 +125,7 @@ struct CertCheck
     int now_val = 0;               // inflated value now at c_first
     int snap_val = 0;              // inflated value at corridor time (if inside the box)
     bool first_center_only = false;  // c_first was a centre-only SFC obstacle
+    double corridor_excess = std::numeric_limits<double>::quiet_NaN();  // at t_first; <= 0 inside
     int center_only_voxels = 0;      // uncertified voxels that were centre-only obstacles
 };
 
@@ -156,6 +185,10 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         }
         r.snap_val = snap_acc.getValue(c);
         r.verdict = (r.snap_val <= 0) ? Verdict::FLIP : Verdict::PLANNED;
+        if (!snap->corridor.empty())
+        {
+            r.corridor_excess = corridorExcess(snap->corridor, traj.getPos(t));
+        }
     };
 
     auto to_index = [&](double t)

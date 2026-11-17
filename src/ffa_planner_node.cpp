@@ -5694,12 +5694,12 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
             const bool has_lo = map_manager_->query_log_odds_at_index(cc.c_first, logodds);
             RCLCPP_WARN(node_handle_->get_logger(),
                         "[CertDiag] %s t=%.2f/%.2fs (%.0f%%) at [%.2f, %.2f, %.2f] now(occ=%d fr=%d) "
-                        "snap(occ=%d fr=%d) center_only=%s(%d) logodds=%s%.2f uncert_voxels=%d start_margin=%d | "
+                        "snap(occ=%d fr=%d) center_only=%s(%d) corridor_excess=%+.3f logodds=%s%.2f uncert_voxels=%d start_margin=%d | "
                         "totals clean=%d flip=%d planned=%d outside=%d",
                         scope_diag::verdictName(cc.verdict), cc.t_first, total_duration,
                         100.0 * cc.t_first / std::max(total_duration, 1e-6), w.x(), w.y(), w.z(),
                         cc.now_val % delta, cc.now_val / delta, cc.snap_val % delta, cc.snap_val / delta,
-                        cc.first_center_only ? "yes" : "no", cc.center_only_voxels,
+                        cc.first_center_only ? "yes" : "no", cc.center_only_voxels, cc.corridor_excess,
                         has_lo ? "" : "(none)", logodds, cc.uncertified_voxels, cc.start_margin_voxels,
                         cert_diag_counts_[0], cert_diag_counts_[1], cert_diag_counts_[2], cert_diag_counts_[3]);
         }
