@@ -100,7 +100,8 @@ enum class Verdict
     CLEAN,
     FLIP,
     PLANNED,
-    OUTSIDE
+    OUTSIDE,
+    TOUCH  // on an uncertified cell's boundary, within touch_tolerance
 };
 
 inline const char *verdictName(Verdict v)
@@ -111,6 +112,7 @@ inline const char *verdictName(Verdict v)
     case Verdict::FLIP: return "FLIP";
     case Verdict::PLANNED: return "PLANNED";
     case Verdict::OUTSIDE: return "OUTSIDE";
+    case Verdict::TOUCH: return "TOUCH";
     }
     return "?";
 }
@@ -126,6 +128,10 @@ struct CertCheck
     int snap_val = 0;              // inflated value at corridor time (if inside the box)
     bool first_center_only = false;  // c_first was a centre-only SFC obstacle
     double corridor_excess = std::numeric_limits<double>::quiet_NaN();  // at t_first; <= 0 inside
+    // How far (m, L-inf) the point at t_first lies inside its uncertified
+    // cell. ~0 means it sits on the cell boundary, which the closed-cell
+    // semantics of the certified region allows.
+    double cell_depth = std::numeric_limits<double>::quiet_NaN();
     int center_only_voxels = 0;      // uncertified voxels that were centre-only obstacles
 };
 
@@ -133,7 +139,8 @@ struct CertCheck
 // apart, so every voxel the swept centre line touches is checked.
 template <typename Traj>
 inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double duration,
-                                const CorridorSnapshot *snap, double dt = 0.01)
+                                const CorridorSnapshot *snap, double dt = 0.01,
+                                double touch_tolerance = 1.1e-3)
 {
     CertCheck r;
     const auto tf = map.get_grid_transform();
@@ -176,6 +183,14 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         }
         r.t_first = t;
         r.c_first = c;
+        {
+            const auto p = traj.getPos(t);
+            const openvdb::Vec3d q = tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z()));
+            const double half = 0.5;
+            const double depth_idx = std::min({half - std::abs(q.x() - c.x()), half - std::abs(q.y() - c.y()),
+                                               half - std::abs(q.z() - c.z())});
+            r.cell_depth = depth_idx * tf->voxelSize()[0];
+        }
         r.now_val = v;
         r.first_center_only = center_only;
         if (!snap || !snap->bbox.isInside(c))
@@ -197,6 +212,8 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         return tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z()));
     };
     openvdb::Vec3d prev = to_index(0.0);
+    // Closed cells: a first point within touch_tolerance of the cell
+    // boundary is a contact, not an entry (box FIRI shrinks cubes by 1 mm).
     double t_prev = 0.0;
     for (double t = dt;; t += dt)
     {
@@ -214,6 +231,10 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         {
             break;
         }
+    }
+    if ((r.verdict == Verdict::PLANNED || r.verdict == Verdict::FLIP) && r.cell_depth <= touch_tolerance)
+    {
+        r.verdict = Verdict::TOUCH;
     }
     return r;
 }

@@ -2194,6 +2194,7 @@ bool TrajOptimizer::loadParameters()
     param_set("diag.certified_check", true, diag_certified_check_);
     param_set("traj_opt.center_only_diagonal_sides", false, center_only_diagonal_sides_);
     param_set("traj_opt.box_obstacles", true, box_obstacles_);
+    param_set("traj_opt.box_obstacle_tolerance", 1.0e-3, box_obstacle_tolerance_);
     param_set("traj_opt.corridor_padding_vox", 2, corridor_padding_vox_);
     param_set("traj_opt.strict_traj", false, strict_traj_);
     param_set("traj_opt.snapshot.enable", false, snapshot_enable_);
@@ -2475,7 +2476,8 @@ bool TrajOptimizer::buildConnectorCell(const Eigen::Vector3d &joint_world,
     bd(5, 3) = lo.z();
 
     std::vector<Eigen::Vector3d> valid_pc;
-    const double box_half = box_obstacles_ ? 0.5 * map_manager_->get_grid_transform()->voxelSize()[0] : 0.0;
+    const double box_half =
+        box_obstacles_ ? 0.5 * map_manager_->get_grid_transform()->voxelSize()[0] - box_obstacle_tolerance_ : 0.0;
     valid_pc.reserve(inflated_points.size());
     for (const auto &p : inflated_points)
     {
@@ -3029,7 +3031,7 @@ bool TrajOptimizer::buildCorridor(const std::vector<Eigen::Vector3d> &path_world
                          corridor_range_,
                          corridor_out,
                          1.0e-6,
-                         box_obstacles_ ? half_voxel.x() : 0.0);
+                         box_obstacles_ ? half_voxel.x() - box_obstacle_tolerance_ : 0.0);
     const double convex_cover_ms = ms_since(stage_t);
     const size_t corridor_before_shortcut = corridor_out.size();
 

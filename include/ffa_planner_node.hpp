@@ -347,8 +347,8 @@ private:
     // Local timer
     rclcpp::TimerBase::SharedPtr local_timer_;
     rclcpp::TimerBase::SharedPtr goal_reach_status_timer_;
-    // [CertDiag] verdict counts: clean, flip, planned, outside (certified_diag.hpp).
-    int cert_diag_counts_[4] = {0, 0, 0, 0};
+    // [CertDiag] verdict counts: clean, flip, planned, outside, touch (certified_diag.hpp).
+    int cert_diag_counts_[5] = {0, 0, 0, 0, 0};
 
     // Shared Data (Global -> Local)
     mutable std::shared_mutex guidance_path_mtx_;

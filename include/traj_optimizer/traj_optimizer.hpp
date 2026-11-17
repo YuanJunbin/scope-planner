@@ -334,6 +334,10 @@ private:
     // Give FIRI each inflated voxel as a solid cube (firi_boxes.hpp) rather
     // than 26 surface samples, so corridors exclude whole cells.
     bool box_obstacles_ = true;
+    // Obstacle cubes are shrunk by this (m) so a seed lying on a face shared
+    // with a certified cell stays separable; corridors may enter an
+    // uncertified cell by at most this much.
+    double box_obstacle_tolerance_ = 1.0e-3;
     int corridor_padding_vox_ = 2;
 
     double time_weight_ = 20.0;
