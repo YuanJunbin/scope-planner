@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Carnegie Mellon University
 
 #include "../include/observe_astar.hpp"
+#include "../include/n26_edge.hpp"
 #include <vdb_edt/ray_trace_util.h>
 
 #include <algorithm>
@@ -358,34 +359,45 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
             }
         }
 
-        // Soft standoff pre-scan (see setClearanceSoftCost).
-        double clearance_mult = 1.0;
-        if (clearance_soft_cost_mult_ > 1.0)
+        // One probe and classification per neighbour; the standoff cost, the
+        // pinch rule and the expansion below all read these (n26_edge.hpp).
+        int nbr_val[27];
+        bool nbr_active[27];
+        TraversalClass nbr_cls[27];
+        uint32_t blocked_mask = 0;
+        uint32_t soft_mask = 0;
+        bool near_occupancy = false;
+        for (int dx = -1; dx <= 1; ++dx)
         {
-            for (int dx = -1; dx <= 1 && clearance_mult == 1.0; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
             {
-                for (int dy = -1; dy <= 1 && clearance_mult == 1.0; ++dy)
+                for (int dz = -1; dz <= 1; ++dz)
                 {
-                    for (int dz = -1; dz <= 1; ++dz)
+                    if (dx == 0 && dy == 0 && dz == 0)
                     {
-                        if (dx == 0 && dy == 0 && dz == 0)
-                        {
-                            continue;
-                        }
-                        int v = 0;
-                        const bool a = map_manager_->query_is_inflated_at_index(
-                            openvdb::Coord(cur->ijk.x() + dx, cur->ijk.y() + dy,
-                                           cur->ijk.z() + dz),
-                            v, inf_acc);
-                        if (a && (v % VDBMap::FRONTIER_INFLATION_DELTA) > 0)
-                        {
-                            clearance_mult = clearance_soft_cost_mult_;
-                            break;
-                        }
+                        continue;
+                    }
+                    const int i = n26::index(dx, dy, dz);
+                    const openvdb::Coord c(cur->ijk.x() + dx, cur->ijk.y() + dy, cur->ijk.z() + dz);
+                    nbr_val[i] = 0;
+                    nbr_active[i] = map_manager_->query_is_inflated_at_index(c, nbr_val[i], inf_acc);
+                    near_occupancy |=
+                        nbr_active[i] && (nbr_val[i] % VDBMap::FRONTIER_INFLATION_DELTA) > 0;
+                    nbr_cls[i] = classifyTraversal(c, nbr_val[i], nbr_active[i]);
+                    if (nbr_cls[i] == TraversalClass::BLOCKED_OCC)
+                    {
+                        blocked_mask |= 1u << i;
+                    }
+                    else if (nbr_cls[i] == TraversalClass::SOFT)
+                    {
+                        soft_mask |= 1u << i;
                     }
                 }
             }
         }
+        // Soft standoff cost (see setClearanceSoftCost).
+        const double clearance_mult =
+            (clearance_soft_cost_mult_ > 1.0 && near_occupancy) ? clearance_soft_cost_mult_ : 1.0;
 
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -398,19 +410,20 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
                         continue;
                     }
 
-                    const openvdb::Coord nbr_ijk(cur->ijk.x() + dx,
-                                                 cur->ijk.y() + dy,
-                                                 cur->ijk.z() + dz);
-
-                    int inflate_val = 0;
-                    const bool is_inflated =
-                        map_manager_->query_is_inflated_at_index(nbr_ijk, inflate_val, inf_acc);
-                    const TraversalClass traversal =
-                        classifyTraversal(nbr_ijk, inflate_val, is_inflated);
-                    if (traversal == TraversalClass::BLOCKED_OCC)
+                    const int i = n26::index(dx, dy, dz);
+                    // Blocked target, or a diagonal whose side cells are blocked.
+                    if ((blocked_mask >> i) & 1u || (blocked_mask & n26::kSideMask[i]))
                     {
                         continue;
                     }
+                    const openvdb::Coord nbr_ijk(cur->ijk.x() + dx,
+                                                 cur->ijk.y() + dy,
+                                                 cur->ijk.z() + dz);
+                    const int inflate_val = nbr_val[i];
+                    const bool is_inflated = nbr_active[i];
+                    // The step's class is the worst over its target and side cells.
+                    const TraversalClass traversal =
+                        (soft_mask & n26::kSideMask[i]) ? TraversalClass::SOFT : nbr_cls[i];
 
                     const ReachLabel next_label = advanceLabel(cur->label, traversal);
                     if (certified_found_ && next_label == ReachLabel::CONTAMINATED)

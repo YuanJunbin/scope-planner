@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Carnegie Mellon University
 
 #include "../include/astar_vdb.hpp"
+#include "../include/n26_edge.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -342,38 +343,38 @@ int Astar::search(const openvdb::Coord &start_ijk,
         expanded_.insert(cur_ijk);
         ++expansions_;
 
-        // Soft clearance penalty: any occupancy-inflated neighbour makes every
-        // step out of this voxel more expensive.
-        double clearance_mult = 1.0;
-        if (clearance_soft_cost_mult_ > 1.0)
+        // One probe per neighbour; the clearance penalty, the pinch rule and
+        // the expansion below all read these (n26_edge.hpp).
+        int nbr_val[27];
+        bool nbr_active[27];
+        uint32_t blocked_mask = 0;
+        bool near_occupancy = false;
+        for (int dx = -1; dx <= 1; ++dx)
         {
-            bool near_occupancy = false;
-            for (int dx = -1; dx <= 1 && !near_occupancy; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
             {
-                for (int dy = -1; dy <= 1 && !near_occupancy; ++dy)
+                for (int dz = -1; dz <= 1; ++dz)
                 {
-                    for (int dz = -1; dz <= 1; ++dz)
+                    if (dx == 0 && dy == 0 && dz == 0)
                     {
-                        if (dx == 0 && dy == 0 && dz == 0)
-                        {
-                            continue;
-                        }
-                        int v = 0;
-                        const bool a = map_manager_->query_is_inflated_at_index(
-                            cur_ijk.offsetBy(dx, dy, dz), v, inf_acc);
-                        if (a && occupancyInflated(v))
-                        {
-                            near_occupancy = true;
-                            break;
-                        }
+                        continue;
+                    }
+                    const int i = n26::index(dx, dy, dz);
+                    const openvdb::Coord c = cur_ijk.offsetBy(dx, dy, dz);
+                    nbr_val[i] = 0;
+                    nbr_active[i] = map_manager_->query_is_inflated_at_index(c, nbr_val[i], inf_acc);
+                    near_occupancy |= nbr_active[i] && occupancyInflated(nbr_val[i]);
+                    if (isBlocked(c, nbr_val[i], nbr_active[i]))
+                    {
+                        blocked_mask |= 1u << i;
                     }
                 }
             }
-            if (near_occupancy)
-            {
-                clearance_mult = clearance_soft_cost_mult_;
-            }
         }
+        // Soft clearance penalty: any occupancy-inflated neighbour makes every
+        // step out of this voxel more expensive.
+        const double clearance_mult =
+            (clearance_soft_cost_mult_ > 1.0 && near_occupancy) ? clearance_soft_cost_mult_ : 1.0;
 
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -385,21 +386,23 @@ int Astar::search(const openvdb::Coord &start_ijk,
                     {
                         continue;
                     }
+                    const int i = n26::index(dx, dy, dz);
+                    if ((blocked_mask >> i) & 1u)
+                    {
+                        continue;
+                    }
+                    // Pinch rule: a diagonal step needs its side cells too.
+                    if (blocked_mask & n26::kSideMask[i])
+                    {
+                        continue;
+                    }
                     const openvdb::Coord nbr_ijk = cur_ijk.offsetBy(dx, dy, dz);
                     if (expanded_.count(nbr_ijk) != 0)
                     {
                         continue;
                     }
-
-                    int inflate_val = 0;
-                    const bool is_active =
-                        map_manager_->query_is_inflated_at_index(nbr_ijk, inflate_val, inf_acc);
-                    if (isBlocked(nbr_ijk, inflate_val, is_active))
-                    {
-                        // Remember blocked voxels so they are queried once.
-                        expanded_.insert(nbr_ijk);
-                        continue;
-                    }
+                    const int inflate_val = nbr_val[i];
+                    const bool is_active = nbr_active[i];
 
                     double step_cost = std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz));
                     step_cost *= clearance_mult;
