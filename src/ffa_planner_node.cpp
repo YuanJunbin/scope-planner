@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Carnegie Mellon University
 
 #include "../include/ffa_planner_node.hpp"
+#include "../include/certified_diag.hpp"
 #include <vdb_edt/ray_trace_util.h>
 #include "../include/vis_tools.hpp"
 #include "../include/visibility_cell_builder.hpp"
@@ -5671,6 +5672,37 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
                     "(len=%.6f m, duration=%.4fs); falling back to non-optimized publisher",
                     accum_len, total_duration);
         return result;
+    }
+
+    if (plan.corridor_snapshot)
+    {
+        const scope_diag::CertCheck cc = scope_diag::checkCertified(
+            *map_manager_, plan.position_traj, total_duration, plan.corridor_snapshot.get());
+        ++cert_diag_counts_[static_cast<int>(cc.verdict)];
+        if (cc.verdict == scope_diag::Verdict::CLEAN)
+        {
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[CertDiag] CLEAN T=%.2fs start_margin=%d | totals clean=%d flip=%d planned=%d outside=%d",
+                        total_duration, cc.start_margin_voxels,
+                        cert_diag_counts_[0], cert_diag_counts_[1], cert_diag_counts_[2], cert_diag_counts_[3]);
+        }
+        else
+        {
+            const openvdb::Vec3d w = map_manager_->get_grid_transform()->indexToWorld(cc.c_first);
+            const int delta = VDBMap::FRONTIER_INFLATION_DELTA;
+            float logodds = 0.0f;
+            const bool has_lo = map_manager_->query_log_odds_at_index(cc.c_first, logodds);
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[CertDiag] %s t=%.2f/%.2fs (%.0f%%) at [%.2f, %.2f, %.2f] now(occ=%d fr=%d) "
+                        "snap(occ=%d fr=%d) center_only=%s(%d) logodds=%s%.2f uncert_voxels=%d start_margin=%d | "
+                        "totals clean=%d flip=%d planned=%d outside=%d",
+                        scope_diag::verdictName(cc.verdict), cc.t_first, total_duration,
+                        100.0 * cc.t_first / std::max(total_duration, 1e-6), w.x(), w.y(), w.z(),
+                        cc.now_val % delta, cc.now_val / delta, cc.snap_val % delta, cc.snap_val / delta,
+                        cc.first_center_only ? "yes" : "no", cc.center_only_voxels,
+                        has_lo ? "" : "(none)", logodds, cc.uncertified_voxels, cc.start_margin_voxels,
+                        cert_diag_counts_[0], cert_diag_counts_[1], cert_diag_counts_[2], cert_diag_counts_[3]);
+        }
     }
 
     RCLCPP_INFO(node_handle_->get_logger(),

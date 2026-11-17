@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Carnegie Mellon University
 
 #include "traj_optimizer/traj_optimizer.hpp"
+#include "certified_diag.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1420,6 +1421,11 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
     stage_t = clock::now();
     std::vector<Eigen::Vector3d> inflated_points;
     map_manager_->extractInflatedSurfacePointsInBox(local_bbox, inflated_points);
+    std::shared_ptr<scope_diag::CorridorSnapshot> diag_snap;
+    if (diag_certified_check_)
+    {
+        diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
+    }
     const size_t raw_inflated_points = inflated_points.size();
     inflated_points = filterPointsNearPath(path_eigen, inflated_points, corridor_range_);
     const size_t filtered_center_points = inflated_points.size();
@@ -1433,6 +1439,14 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                                   *tf,
                                                   center_only_keys,
                                                   &center_only_voxels);
+    if (diag_snap)
+    {
+        for (const auto &c : center_only_voxels)
+        {
+            diag_snap->center_only.insert(worldToRoundedCoord(*tf, c));
+        }
+        plan_out.corridor_snapshot = diag_snap;
+    }
     t_extract_ms = ms_since(stage_t);
     RCLCPP_DEBUG(node_handle_->get_logger(),
                  "[TrajOpt][Tube] raw_surface_pts=%zu filtered_center_pts=%zu center_only=%zu sfc_pts=%zu keep_radius=%.2f voxel=%.3f",
@@ -1802,6 +1816,11 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     stage_t = clock::now();
     std::vector<Eigen::Vector3d> inflated_points;
     map_manager_->extractInflatedSurfacePointsInBox(local_bbox, inflated_points);
+    std::shared_ptr<scope_diag::CorridorSnapshot> diag_snap;
+    if (diag_certified_check_)
+    {
+        diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
+    }
     const size_t raw_inflated_points = inflated_points.size();
     inflated_points = filterPointsNearPath(path_eigen, inflated_points, corridor_range_);
     const size_t filtered_center_points = inflated_points.size();
@@ -1815,6 +1834,14 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
                                                   *tf,
                                                   center_only_keys,
                                                   &center_only_voxels);
+    if (diag_snap)
+    {
+        for (const auto &c : center_only_voxels)
+        {
+            diag_snap->center_only.insert(worldToRoundedCoord(*tf, c));
+        }
+        plan_out.corridor_snapshot = diag_snap;
+    }
     t_extract_ms = ms_since(stage_t);
     RCLCPP_DEBUG(node_handle_->get_logger(),
                  "[TrajOpt][Tube] raw_surface_pts=%zu filtered_center_pts=%zu center_only=%zu sfc_pts=%zu keep_radius=%.2f voxel=%.3f",
@@ -2152,6 +2179,7 @@ bool TrajOptimizer::loadParameters()
 
     param_set("traj_opt.corridor_progress", 1.0, corridor_progress_);
     param_set("traj_opt.corridor_range", 1.5, corridor_range_);
+    param_set("diag.certified_check", true, diag_certified_check_);
     param_set("traj_opt.corridor_padding_vox", 2, corridor_padding_vox_);
     param_set("traj_opt.strict_traj", false, strict_traj_);
     param_set("traj_opt.snapshot.enable", false, snapshot_enable_);
@@ -2785,6 +2813,11 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
 
     std::vector<Eigen::Vector3d> inflated_points;
     map_manager_->extractInflatedSurfacePointsInBox(local_bbox, inflated_points);
+    std::shared_ptr<scope_diag::CorridorSnapshot> diag_snap;
+    if (diag_certified_check_)
+    {
+        diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
+    }
     // The connector cells inflate FIRI boxes centered on the visibility-cell
     // seed, which may sit off the motion path; include it in the filter
     // polyline so their obstacle points survive the pre-cull.
@@ -2801,6 +2834,14 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
                                                   *tf,
                                                   center_only_keys,
                                                   &center_only_voxels);
+    if (diag_snap)
+    {
+        for (const auto &c : center_only_voxels)
+        {
+            diag_snap->center_only.insert(worldToRoundedCoord(*tf, c));
+        }
+        plan_out.corridor_snapshot = diag_snap;
+    }
 
     std::vector<CorridorCell> in_cells;
     if (!buildMotionCorridor(path_in, local_bbox, inflated_points, in_cells, true))

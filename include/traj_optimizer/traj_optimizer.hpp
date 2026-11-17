@@ -22,6 +22,11 @@
 #include <string>
 #include <vector>
 
+namespace scope_diag
+{
+struct CorridorSnapshot;
+}
+
 namespace traj_optimizer
 {
 
@@ -95,6 +100,9 @@ struct OptimizedPlan
     // monitoring instead of re-projecting a 3D anchor onto the published
     // polyline (which fails on degenerate / zero-length segments).
     double anchor_time = -1.0;
+    // Inflated grid inside the corridor box when the corridor obstacles were
+    // extracted (diag.certified_check); see certified_diag.hpp.
+    std::shared_ptr<const scope_diag::CorridorSnapshot> corridor_snapshot;
 
     void clear()
     {
@@ -319,6 +327,7 @@ private:
 
     double corridor_progress_ = 1.0;
     double corridor_range_ = 1.5;
+    bool diag_certified_check_ = true;
     int corridor_padding_vox_ = 2;
 
     double time_weight_ = 20.0;

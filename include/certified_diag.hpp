@@ -1,0 +1,188 @@
+#pragma once
+
+// Certified-set diagnostic for published trajectories.
+//
+// SCOPE's safety claim: a trajectory that stays in the certified set (free
+// space minus occupied inflation minus frontier inflation) is safe. Unknown
+// space is always behind frontier inflation, so it can never be certified,
+// and known voxels never return to unknown, so frontier inflation only
+// shrinks. The certified set can therefore lose a voxel only when a voxel
+// flips to occupied.
+//
+// This diagnostic checks every published optimized trajectory against the
+// current inflated grid. It also checks against a snapshot taken when the
+// corridor obstacles were extracted, and sorts the first uncertified voxel
+// into one of three cases:
+//   FLIP    certified at corridor time, uncertified now: the map changed
+//           during planning (noise, or a map correction)
+//   PLANNED already uncertified at corridor time: the trajectory left the
+//           certified set the planner had. This is a planner bug.
+//   OUTSIDE outside the snapshot box: the trajectory left the corridor
+//           domain. This is also a planner bug.
+// Voxels before the first certified voxel are counted separately as
+// start-margin voxels: the vehicle is already inside a margin, and getting
+// out is the startup escape's job.
+
+#include <algorithm>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
+
+#include <openvdb/openvdb.h>
+#include <vdb_edt/ray_trace_util.h>
+#include <vdb_edt/vdbmap.h>
+
+namespace scope_diag
+{
+
+struct CorridorSnapshot
+{
+    openvdb::CoordBBox bbox;
+    openvdb::Int32Grid::Ptr inflated;  // inflated-grid values inside bbox
+    // Inflated voxels next to a diagonal guidance step that entered the SFC
+    // obstacle set as their centre only, not their cube (traj_optimizer.cpp,
+    // findDiagonalSideVoxelKeys).
+    std::set<openvdb::Coord> center_only;
+};
+
+// Copies the inflated grid inside bbox, holding the map's shared lock.
+inline std::shared_ptr<CorridorSnapshot> snapshotInflated(const VDBMap &map,
+                                                                const openvdb::CoordBBox &bbox)
+{
+    auto snap = std::make_shared<CorridorSnapshot>();
+    snap->bbox = bbox;
+    snap->inflated = openvdb::Int32Grid::create(0);
+    openvdb::Int32Grid::Accessor out = snap->inflated->getAccessor();
+    std::shared_lock<std::shared_mutex> lk(map.get_map_mutex());
+    const openvdb::Int32Grid::ConstAccessor acc = map.get_inflated_accessor();
+    for (auto it = bbox.begin(); it; ++it)
+    {
+        const int v = acc.getValue(*it);
+        if (v != 0)
+        {
+            out.setValue(*it, v);
+        }
+    }
+    return snap;
+}
+
+enum class Verdict
+{
+    CLEAN,
+    FLIP,
+    PLANNED,
+    OUTSIDE
+};
+
+inline const char *verdictName(Verdict v)
+{
+    switch (v)
+    {
+    case Verdict::CLEAN: return "CLEAN";
+    case Verdict::FLIP: return "FLIP";
+    case Verdict::PLANNED: return "PLANNED";
+    case Verdict::OUTSIDE: return "OUTSIDE";
+    }
+    return "?";
+}
+
+struct CertCheck
+{
+    Verdict verdict = Verdict::CLEAN;
+    int start_margin_voxels = 0;   // leading uncertified run (vehicle inside a margin)
+    int uncertified_voxels = 0;    // distinct uncertified voxels after the first certified one
+    double t_first = -1.0;         // trajectory time of the first such voxel
+    openvdb::Coord c_first{0, 0, 0};
+    int now_val = 0;               // inflated value now at c_first
+    int snap_val = 0;              // inflated value at corridor time (if inside the box)
+    bool first_center_only = false;  // c_first was a centre-only SFC obstacle
+    int center_only_voxels = 0;      // uncertified voxels that were centre-only obstacles
+};
+
+// Walks the trajectory with an exact voxel traversal between samples dt
+// apart, so every voxel the swept centre line touches is checked.
+template <typename Traj>
+inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double duration,
+                                const CorridorSnapshot *snap, double dt = 0.01)
+{
+    CertCheck r;
+    const auto tf = map.get_grid_transform();
+    std::shared_lock<std::shared_mutex> lk(map.get_map_mutex());
+    const openvdb::Int32Grid::ConstAccessor acc = map.get_inflated_accessor();
+    openvdb::Int32Grid::ConstAccessor snap_acc =
+        snap ? snap->inflated->getConstAccessor() : acc;
+
+    bool seen_certified = false;
+    bool have_last = false;
+    openvdb::Coord last{0, 0, 0};
+    auto visit_voxel = [&](const openvdb::Coord &c, double t)
+    {
+        if (have_last && c == last)
+        {
+            return;
+        }
+        have_last = true;
+        last = c;
+        const int v = acc.getValue(c);
+        if (v <= 0)
+        {
+            seen_certified = true;
+            return;
+        }
+        if (!seen_certified)
+        {
+            ++r.start_margin_voxels;
+            return;
+        }
+        ++r.uncertified_voxels;
+        const bool center_only = snap && snap->center_only.count(c) != 0;
+        if (center_only)
+        {
+            ++r.center_only_voxels;
+        }
+        if (r.verdict != Verdict::CLEAN)
+        {
+            return;
+        }
+        r.t_first = t;
+        r.c_first = c;
+        r.now_val = v;
+        r.first_center_only = center_only;
+        if (!snap || !snap->bbox.isInside(c))
+        {
+            r.verdict = Verdict::OUTSIDE;
+            return;
+        }
+        r.snap_val = snap_acc.getValue(c);
+        r.verdict = (r.snap_val <= 0) ? Verdict::FLIP : Verdict::PLANNED;
+    };
+
+    auto to_index = [&](double t)
+    {
+        const auto p = traj.getPos(t);
+        return tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z()));
+    };
+    openvdb::Vec3d prev = to_index(0.0);
+    double t_prev = 0.0;
+    for (double t = dt;; t += dt)
+    {
+        const double tc = std::min(t, duration);
+        const openvdb::Vec3d cur = to_index(tc);
+        ffa::traverseSegment(prev, cur,
+                             [&](const openvdb::Coord &c, double s, bool)
+                             {
+                                 visit_voxel(c, t_prev + std::min(s, 1.0) * (tc - t_prev));
+                                 return true;
+                             });
+        prev = cur;
+        t_prev = tc;
+        if (tc >= duration)
+        {
+            break;
+        }
+    }
+    return r;
+}
+
+}  // namespace scope_diag
