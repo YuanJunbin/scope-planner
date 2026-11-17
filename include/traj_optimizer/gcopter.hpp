@@ -1359,8 +1359,16 @@ namespace gcopter
                 const double pieceLen = c.norm();
                 const double timeByVel = pieceLen / std::max(speed, 1.0e-6);
                 const double timeByAcc = std::sqrt(2.0 * pieceLen / std::max(maxAcc, 1.0e-6));
+                // Floor: the time to move kInitMinPieceLength from rest at
+                // maxAcc. A zero-length piece (e.g. a visibility cell that
+                // the shortest path only touches, with minPieces >= 2) used
+                // to get 1 ms, which leaves MINCO's cost ~dp^2/T^5 so
+                // ill-conditioned that L-BFGS can stall there and report
+                // convergence.
+                constexpr double kInitMinPieceLength = 0.05;
+                const double minPieceTime = std::sqrt(2.0 * kInitMinPieceLength / std::max(maxAcc, 1.0e-6));
                 const double pieceTime =
-                    std::max(std::max(timeByVel, timeByAcc) * std::max(timeMargin, 1.0), 1.0e-3);
+                    std::max(std::max(timeByVel, timeByAcc) * std::max(timeMargin, 1.0), minPieceTime);
                 timeAlloc.segment(j, l).setConstant(pieceTime);
                 j += l;
                 for (int m = 0; m < l; m++)

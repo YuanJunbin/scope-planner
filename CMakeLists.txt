@@ -123,6 +123,10 @@ if(BUILD_TESTING)
   add_executable(test_firi_boxes test/test_firi_boxes.cpp)
   target_include_directories(test_firi_boxes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
   add_test(NAME test_firi_boxes COMMAND test_firi_boxes)
+  add_executable(test_gcopter_degenerate_cell test/test_gcopter_degenerate_cell.cpp)
+  target_include_directories(test_gcopter_degenerate_cell PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/traj_optimizer ${EIGEN3_INCLUDE_DIR})
+  add_test(NAME test_gcopter_degenerate_cell COMMAND test_gcopter_degenerate_cell)
 endif()
 
 ament_package()
