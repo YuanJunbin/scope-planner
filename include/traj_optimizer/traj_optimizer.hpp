@@ -328,6 +328,9 @@ private:
     double corridor_progress_ = 1.0;
     double corridor_range_ = 1.5;
     bool diag_certified_check_ = true;
+    // Legacy: feed inflated side voxels of diagonal path steps to FIRI as
+    // centres only. Superseded by the N26 pinch rule in the searches.
+    bool center_only_diagonal_sides_ = false;
     int corridor_padding_vox_ = 2;
 
     double time_weight_ = 20.0;

@@ -1432,7 +1432,8 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
     const double voxel_size = tf->voxelSize()[0];
-    const std::set<CoordKey> center_only_keys = findDiagonalSideVoxelKeys(path_eigen, *tf);
+    const std::set<CoordKey> center_only_keys =
+        center_only_diagonal_sides_ ? findDiagonalSideVoxelKeys(path_eigen, *tf) : std::set<CoordKey>{};
     std::vector<Eigen::Vector3d> center_only_voxels;
     inflated_points = expandInflatedCentersForSfc(inflated_voxel_centers,
                                                   voxel_size,
@@ -1827,7 +1828,8 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
     const double voxel_size = tf->voxelSize()[0];
-    const std::set<CoordKey> center_only_keys = findDiagonalSideVoxelKeys(path_eigen, *tf);
+    const std::set<CoordKey> center_only_keys =
+        center_only_diagonal_sides_ ? findDiagonalSideVoxelKeys(path_eigen, *tf) : std::set<CoordKey>{};
     std::vector<Eigen::Vector3d> center_only_voxels;
     inflated_points = expandInflatedCentersForSfc(inflated_voxel_centers,
                                                   voxel_size,
@@ -2180,6 +2182,7 @@ bool TrajOptimizer::loadParameters()
     param_set("traj_opt.corridor_progress", 1.0, corridor_progress_);
     param_set("traj_opt.corridor_range", 1.5, corridor_range_);
     param_set("diag.certified_check", true, diag_certified_check_);
+    param_set("traj_opt.center_only_diagonal_sides", false, center_only_diagonal_sides_);
     param_set("traj_opt.corridor_padding_vox", 2, corridor_padding_vox_);
     param_set("traj_opt.strict_traj", false, strict_traj_);
     param_set("traj_opt.snapshot.enable", false, snapshot_enable_);
@@ -2827,7 +2830,8 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
     const double voxel_size = tf->voxelSize()[0];
-    const std::set<CoordKey> center_only_keys = findDiagonalSideVoxelKeys(full_path, *tf);
+    const std::set<CoordKey> center_only_keys =
+        center_only_diagonal_sides_ ? findDiagonalSideVoxelKeys(full_path, *tf) : std::set<CoordKey>{};
     std::vector<Eigen::Vector3d> center_only_voxels;
     inflated_points = expandInflatedCentersForSfc(inflated_voxel_centers,
                                                   voxel_size,
