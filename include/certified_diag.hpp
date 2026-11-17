@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Carnegie Mellon University
+
 #pragma once
 
 // Certified-set diagnostic for published trajectories.

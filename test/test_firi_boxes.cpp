@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Carnegie Mellon University
+
 // Unit tests for firi::sdmn and firi::firiBoxes.
 //  1. sdmn matches a brute-force active-set enumeration on random problems.
 //  2. firiBoxes polytopes contain the seed and no box interior: dense

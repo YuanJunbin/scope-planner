@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause AND MIT
+// Copyright (c) 2026 Carnegie Mellon University
+// The iteration skeleton (ellipsoid transforms, greedy halfspace selection)
+// is adapted from firi.hpp, Copyright (c) 2021 Zhepei Wang, MIT License;
+// see the permission notice at the top of firi.hpp.
+
 #pragma once
 
 // FIRI with solid axis-aligned box obstacles.
