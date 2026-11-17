@@ -1425,6 +1425,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
     if (diag_certified_check_)
     {
         diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
+        diag_snap->source = "path";
     }
     const size_t raw_inflated_points = inflated_points.size();
     inflated_points = filterPointsNearPath(path_eigen, inflated_points, corridor_range_);
@@ -1826,6 +1827,7 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     if (diag_certified_check_)
     {
         diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
+        diag_snap->source = "stitched";
     }
     const size_t raw_inflated_points = inflated_points.size();
     inflated_points = filterPointsNearPath(path_eigen, inflated_points, corridor_range_);
@@ -2584,6 +2586,11 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
     if (plan_out.corridor_snapshot)
     {
         plan_out.corridor_snapshot->corridor = corridor;
+        plan_out.corridor_snapshot->cell_types.clear();
+        for (const auto &cell : corridor_seq.cells)
+        {
+            plan_out.corridor_snapshot->cell_types.push_back(static_cast<int>(cell.type));
+        }
     }
     const bool setup_ok = optimizer.setup(time_weight_,
                                           jerk_weight_,
@@ -2841,6 +2848,7 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
     if (diag_certified_check_)
     {
         diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
+        diag_snap->source = "viscell";
     }
     // The connector cells inflate FIRI boxes centered on the visibility-cell
     // seed, which may sit off the motion path; include it in the filter

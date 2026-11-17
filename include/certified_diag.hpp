@@ -54,7 +54,37 @@ struct CorridorSnapshot
     // Corridor polytopes handed to the optimizer, GCOPTER H-form: rows
     // [a, b] with a.x + b <= 0 inside.
     std::vector<Eigen::MatrixX4d> corridor;
+    const char *source = "?";  // optimizer entry that took the snapshot
+    // Per-polytope kind for corridor sequences: 0 motion (FIRI), 1 visibility
+    // cell (visibility_cell_builder). Empty for plain FIRI corridors.
+    std::vector<int> cell_types;
 };
+
+// Index of the polytope containing p, or of the one p is least outside.
+inline int nearestPolytope(const std::vector<Eigen::MatrixX4d> &corridor, const Eigen::Vector3d &p)
+{
+    int best_i = -1;
+    double best = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < corridor.size(); ++i)
+    {
+        const Eigen::MatrixX4d &h = corridor[i];
+        double worst = -std::numeric_limits<double>::infinity();
+        for (int r = 0; r < h.rows(); ++r)
+        {
+            const double n = h.row(r).head<3>().norm();
+            if (n > 0.0)
+            {
+                worst = std::max(worst, (h.row(r).head<3>().dot(p) + h(r, 3)) / n);
+            }
+        }
+        if (worst < best)
+        {
+            best = worst;
+            best_i = static_cast<int>(i);
+        }
+    }
+    return best_i;
+}
 
 // Signed distance of p outside the corridor: <= 0 if p lies in some polytope
 // (the most interior polytope wins), else the smallest outward violation.
@@ -135,6 +165,14 @@ struct CertCheck
     // cell. ~0 means it sits on the cell boundary, which the closed-cell
     // semantics of the certified region allows.
     double cell_depth = std::numeric_limits<double>::quiet_NaN();
+    // Start-state checks: excess of p(0) outside the corridor, and the
+    // largest outward speed (m/s) of v(0) across the faces of the first
+    // polytope that p(0) is within 1 cm of.
+    double start_excess = std::numeric_limits<double>::quiet_NaN();
+    double start_v_out = std::numeric_limits<double>::quiet_NaN();
+    bool snap_bbox_has_start = false;
+    int poly_index = -1;  // polytope nearest to the point at t_first
+    int poly_type = -1;   // its cell type, if known
     int center_only_voxels = 0;      // uncertified voxels that were centre-only obstacles
 };
 
@@ -186,6 +224,16 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         }
         r.t_first = t;
         r.c_first = c;
+        if (snap && !snap->corridor.empty())
+        {
+            const auto pt = traj.getPos(t);
+            r.poly_index = nearestPolytope(snap->corridor, pt);
+            if (r.poly_index >= 0 && r.poly_index < static_cast<int>(snap->cell_types.size()))
+            {
+                r.poly_type = snap->cell_types[r.poly_index];
+            }
+            r.corridor_excess = corridorExcess(snap->corridor, pt);
+        }
         {
             const auto p = traj.getPos(t);
             const openvdb::Vec3d q = tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z()));
@@ -214,6 +262,34 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         const auto p = traj.getPos(t);
         return tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z()));
     };
+    if (snap && !snap->corridor.empty())
+    {
+        const auto p0 = traj.getPos(0.0);
+        const auto v0 = traj.getVel(0.0);
+        r.start_excess = corridorExcess(snap->corridor, p0);
+        const Eigen::MatrixX4d &h = snap->corridor.front();
+        double vout = -std::numeric_limits<double>::infinity();
+        for (int row = 0; row < h.rows(); ++row)
+        {
+            const double n = h.row(row).head<3>().norm();
+            if (n <= 0.0)
+            {
+                continue;
+            }
+            const double dist = (h.row(row).head<3>().dot(p0) + h(row, 3)) / n;
+            if (dist > -0.01)
+            {
+                vout = std::max(vout, h.row(row).head<3>().dot(v0) / n);
+            }
+        }
+        r.start_v_out = vout;
+    }
+    if (snap)
+    {
+        const auto p0 = traj.getPos(0.0);
+        const openvdb::Vec3d q0 = tf->worldToIndex(openvdb::Vec3d(p0.x(), p0.y(), p0.z()));
+        r.snap_bbox_has_start = snap->bbox.isInside(openvdb::Coord::round(q0));
+    }
     openvdb::Vec3d prev = to_index(0.0);
     // Closed cells: a first point within touch_tolerance of the cell
     // boundary is a contact, not an entry (box FIRI shrinks cubes by 1 mm).

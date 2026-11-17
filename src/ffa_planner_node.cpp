@@ -5694,13 +5694,16 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
             float logodds = 0.0f;
             const bool has_lo = map_manager_->query_log_odds_at_index(cc.c_first, logodds);
             RCLCPP_WARN(node_handle_->get_logger(),
-                        "[CertDiag] %s t=%.2f/%.2fs (%.0f%%) at [%.2f, %.2f, %.2f] now(occ=%d fr=%d) "
-                        "snap(occ=%d fr=%d) center_only=%s(%d) corridor_excess=%+.4f cell_depth=%.4f logodds=%s%.2f uncert_voxels=%d start_margin=%d | "
+                        "[CertDiag] %s src=%s t=%.2f/%.2fs (%.0f%%) at [%.2f, %.2f, %.2f] now(occ=%d fr=%d) "
+                        "snap(occ=%d fr=%d) center_only=%s(%d) corridor_excess=%+.4f cell_depth=%.4f start_excess=%+.4f start_vout=%+.2f bbox_has_start=%d poly=%d/%zu type=%d logodds=%s%.2f uncert_voxels=%d start_margin=%d | "
                         "totals clean=%d flip=%d planned=%d outside=%d touch=%d",
-                        scope_diag::verdictName(cc.verdict), cc.t_first, total_duration,
+                        scope_diag::verdictName(cc.verdict), plan.corridor_snapshot->source, cc.t_first,
+                        total_duration,
                         100.0 * cc.t_first / std::max(total_duration, 1e-6), w.x(), w.y(), w.z(),
                         cc.now_val % delta, cc.now_val / delta, cc.snap_val % delta, cc.snap_val / delta,
                         cc.first_center_only ? "yes" : "no", cc.center_only_voxels, cc.corridor_excess, cc.cell_depth,
+                        cc.start_excess, cc.start_v_out, cc.snap_bbox_has_start ? 1 : 0,
+                        cc.poly_index, plan.corridor_snapshot->corridor.size(), cc.poly_type,
                         has_lo ? "" : "(none)", logodds, cc.uncertified_voxels, cc.start_margin_voxels,
                         cert_diag_counts_[0], cert_diag_counts_[1], cert_diag_counts_[2], cert_diag_counts_[3],
                         cert_diag_counts_[4]);
