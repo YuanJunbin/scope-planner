@@ -118,4 +118,11 @@ install(PROGRAMS
   scripts/exploration_manager.py
   DESTINATION lib/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  # Header-only geometry tests; run with colcon test.
+  add_executable(test_firi_boxes test/test_firi_boxes.cpp)
+  target_include_directories(test_firi_boxes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
+  add_test(NAME test_firi_boxes COMMAND test_firi_boxes)
+endif()
+
 ament_package()

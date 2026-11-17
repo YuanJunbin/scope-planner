@@ -1435,7 +1435,8 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
     const std::set<CoordKey> center_only_keys =
         center_only_diagonal_sides_ ? findDiagonalSideVoxelKeys(path_eigen, *tf) : std::set<CoordKey>{};
     std::vector<Eigen::Vector3d> center_only_voxels;
-    inflated_points = expandInflatedCentersForSfc(inflated_voxel_centers,
+    inflated_points = box_obstacles_ ? inflated_voxel_centers
+                                     : expandInflatedCentersForSfc(inflated_voxel_centers,
                                                   voxel_size,
                                                   *tf,
                                                   center_only_keys,
@@ -1835,7 +1836,8 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     const std::set<CoordKey> center_only_keys =
         center_only_diagonal_sides_ ? findDiagonalSideVoxelKeys(path_eigen, *tf) : std::set<CoordKey>{};
     std::vector<Eigen::Vector3d> center_only_voxels;
-    inflated_points = expandInflatedCentersForSfc(inflated_voxel_centers,
+    inflated_points = box_obstacles_ ? inflated_voxel_centers
+                                     : expandInflatedCentersForSfc(inflated_voxel_centers,
                                                   voxel_size,
                                                   *tf,
                                                   center_only_keys,
@@ -2191,6 +2193,7 @@ bool TrajOptimizer::loadParameters()
     param_set("traj_opt.corridor_range", 1.5, corridor_range_);
     param_set("diag.certified_check", true, diag_certified_check_);
     param_set("traj_opt.center_only_diagonal_sides", false, center_only_diagonal_sides_);
+    param_set("traj_opt.box_obstacles", true, box_obstacles_);
     param_set("traj_opt.corridor_padding_vox", 2, corridor_padding_vox_);
     param_set("traj_opt.strict_traj", false, strict_traj_);
     param_set("traj_opt.snapshot.enable", false, snapshot_enable_);
@@ -2472,10 +2475,11 @@ bool TrajOptimizer::buildConnectorCell(const Eigen::Vector3d &joint_world,
     bd(5, 3) = lo.z();
 
     std::vector<Eigen::Vector3d> valid_pc;
+    const double box_half = box_obstacles_ ? 0.5 * map_manager_->get_grid_transform()->voxelSize()[0] : 0.0;
     valid_pc.reserve(inflated_points.size());
     for (const auto &p : inflated_points)
     {
-        if ((bd.leftCols<3>() * p + bd.rightCols<1>()).maxCoeff() < 0.0)
+        if ((bd.leftCols<3>() * p + bd.rightCols<1>()).maxCoeff() < box_half)
         {
             valid_pc.push_back(p);
         }
@@ -2488,7 +2492,10 @@ bool TrajOptimizer::buildConnectorCell(const Eigen::Vector3d &joint_world,
     }
 
     Eigen::MatrixX4d gap;
-    if (!firi::firi(bd, pc, joint_world, joint_world, gap, 1, 1.0e-6))
+    const bool gap_ok = box_half > 0.0
+                            ? firi::firiBoxes(bd, pc, box_half, joint_world, joint_world, gap, 1, 1.0e-6)
+                            : firi::firi(bd, pc, joint_world, joint_world, gap, 1, 1.0e-6);
+    if (!gap_ok)
     {
         return false;
     }
@@ -2845,7 +2852,8 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
     const std::set<CoordKey> center_only_keys =
         center_only_diagonal_sides_ ? findDiagonalSideVoxelKeys(full_path, *tf) : std::set<CoordKey>{};
     std::vector<Eigen::Vector3d> center_only_voxels;
-    inflated_points = expandInflatedCentersForSfc(inflated_voxel_centers,
+    inflated_points = box_obstacles_ ? inflated_voxel_centers
+                                     : expandInflatedCentersForSfc(inflated_voxel_centers,
                                                   voxel_size,
                                                   *tf,
                                                   center_only_keys,
@@ -3020,7 +3028,8 @@ bool TrajOptimizer::buildCorridor(const std::vector<Eigen::Vector3d> &path_world
                          corridor_progress_,
                          corridor_range_,
                          corridor_out,
-                         1.0e-6);
+                         1.0e-6,
+                         box_obstacles_ ? half_voxel.x() : 0.0);
     const double convex_cover_ms = ms_since(stage_t);
     const size_t corridor_before_shortcut = corridor_out.size();
 

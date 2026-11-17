@@ -30,6 +30,7 @@
 
 #include "geo_utils.hpp"
 #include "firi.hpp"
+#include "firi_boxes.hpp"
 
 #include <deque>
 #include <memory>
@@ -45,7 +46,8 @@ namespace sfc_gen
                             const double &progress,
                             const double &range,
                             std::vector<Eigen::MatrixX4d> &hpolys,
-                            const double eps = 1.0e-6)
+                            const double eps = 1.0e-6,
+                            const double box_half = 0.0)
     {
         hpolys.clear();
         const int n = path.size();
@@ -83,10 +85,12 @@ namespace sfc_gen
             bd(4, 3) = -std::min(std::max(a(2), b(2)) + range, highCorner(2));
             bd(5, 3) = +std::max(std::min(a(2), b(2)) - range, lowCorner(2));
 
+            // box_half > 0: points are centres of solid cubes; keep every
+            // cube that reaches into the region (bd rows are unit axes).
             valid_pc.clear();
             for (const Eigen::Vector3d &p : points)
             {
-                if ((bd.leftCols<3>() * p + bd.rightCols<1>()).maxCoeff() < 0.0)
+                if ((bd.leftCols<3>() * p + bd.rightCols<1>()).maxCoeff() < box_half)
                 {
                     valid_pc.emplace_back(p);
                 }
@@ -98,7 +102,9 @@ namespace sfc_gen
                 pc.col(static_cast<Eigen::Index>(j)) = valid_pc[j];
             }
 
-            if (!firi::firi(bd, pc, a, b, hp, 4, 1.0e-6))
+            const bool hp_ok = box_half > 0.0 ? firi::firiBoxes(bd, pc, box_half, a, b, hp, 4, 1.0e-6)
+                                              : firi::firi(bd, pc, a, b, hp, 4, 1.0e-6);
+            if (!hp_ok)
             {
                 hpolys.clear();
                 return;
@@ -110,7 +116,10 @@ namespace sfc_gen
                 if (3 <= ((hp * ah).array() > -eps).cast<int>().sum() +
                              ((hpolys.back() * ah).array() > -eps).cast<int>().sum())
                 {
-                    if (!firi::firi(bd, pc, a, a, gap, 1, 1.0e-6))
+                    const bool gap_ok = box_half > 0.0
+                                            ? firi::firiBoxes(bd, pc, box_half, a, a, gap, 1, 1.0e-6)
+                                            : firi::firi(bd, pc, a, a, gap, 1, 1.0e-6);
+                    if (!gap_ok)
                     {
                         hpolys.clear();
                         return;

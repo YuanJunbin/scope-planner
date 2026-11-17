@@ -331,6 +331,9 @@ private:
     // Legacy: feed inflated side voxels of diagonal path steps to FIRI as
     // centres only. Superseded by the N26 pinch rule in the searches.
     bool center_only_diagonal_sides_ = false;
+    // Give FIRI each inflated voxel as a solid cube (firi_boxes.hpp) rather
+    // than 26 surface samples, so corridors exclude whole cells.
+    bool box_obstacles_ = true;
     int corridor_padding_vox_ = 2;
 
     double time_weight_ = 20.0;
