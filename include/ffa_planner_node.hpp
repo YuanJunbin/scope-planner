@@ -181,6 +181,9 @@ private:
         // and stitch monitoring should NOT be armed.
         builtin_interfaces::msg::Time trajectory_stamp;
         double anchor_time = -1.0;
+        // The visibility cell of a promoted anchor could not be built: the
+        // anchor no longer observes its clear point. Nothing was published.
+        bool anchor_cell_unavailable = false;
     };
 
     // Bookkeeping returned by every publish function (optimizer-based and
@@ -349,6 +352,10 @@ private:
     rclcpp::TimerBase::SharedPtr goal_reach_status_timer_;
     // [CertDiag] verdict counts: clean, flip, planned, outside, touch (certified_diag.hpp).
     int cert_diag_counts_[5] = {0, 0, 0, 0, 0};
+    // Continuation sampled from the executing trajectory for the optimizer's
+    // [TrajOpt][Bad] diagnostic: horizon and spacing (s).
+    double continuation_horizon_ = 1.0;
+    double continuation_dt_ = 0.1;
 
     // Shared Data (Global -> Local)
     mutable std::shared_mutex guidance_path_mtx_;
@@ -402,10 +409,30 @@ private:
         uint64_t traj_id = 0;  // source cache id; 0 means invalid
         bool valid = false;
         bool at_end = false;   // clamped to trajectory end
+        double stamp_s = 0.0;  // node-clock time of the sample (s)
     };
 
     mutable std::shared_mutex lookahead_mtx_;
     LookaheadState cached_lookahead_;
+    // The sample the current local plan starts from (getPlanStartState). The
+    // optimizer's start state comes from this same sample: the cache keeps
+    // advancing while the plan is searched (100-250 ms). Local callback
+    // group only.
+    LookaheadState plan_start_lookahead_;
+
+    // Corridor of the last published optimized plan, keyed by the trajectory
+    // cache id, for receding replans to inherit (makeInheritedCorridor).
+    // Local callback group only.
+    struct PublishedCorridor
+    {
+        uint64_t traj_id = 0;  // 0: the cached trajectory has no corridor
+        traj_optimizer::OptimizedPlan::PositionTrajectory traj;
+        std::vector<Eigen::MatrixX4d> polytopes;
+        std::vector<int> piece_poly;
+        std::vector<int> cell_types;
+        std::shared_ptr<const scope_diag::CorridorSnapshot> built;
+    };
+    PublishedCorridor published_corridor_;
 
     // Set true whenever the most recent tracking_point diverges from where
     // the cached trajectory says the controller should be right now.
@@ -657,7 +684,8 @@ private:
     // when lookahead is invalid AND TF is not yet ready. WARNs (throttled)
     // whenever fallback is taken so we can see how often it happens.
     // NOTE: arrival/distance checks should keep using getRobotPose directly.
-    bool getPlanStartState(Eigen::Vector3d &pos, double &yaw) const;
+    // `used`, if given, receives the lookahead sample (invalid on fallback).
+    bool getPlanStartState(Eigen::Vector3d &pos, double &yaw, LookaheadState *used = nullptr) const;
 
     // Publish a small MarkerArray (sphere + yaw arrow + connector to tp)
     // showing the current lookahead sample in RViz.
@@ -723,7 +751,65 @@ private:
         const std::vector<openvdb::Vec3d> &path_out,
         double start_yaw,
         double observation_yaw,
-        double final_yaw);
+        double final_yaw,
+        const traj_optimizer::InheritedCorridor *inherited = nullptr);
+    // Corridor head for a receding replan from plan_start_lookahead_ to
+    // `anchor`: the executing plan's polytopes from the piece holding the
+    // lookahead to its end, which must be at `anchor`. Sets reason when the
+    // executing plan cannot provide one.
+    bool makeInheritedCorridor(const openvdb::Vec3d &anchor,
+                               traj_optimizer::InheritedCorridor &out,
+                               std::string &reason) const;
+    // Corridor head for any other replan from plan_start_lookahead_: the
+    // executing plan's braking stretch (TrajOptimizer::makeBrakingHead).
+    // False with an empty reason when there is nothing to inherit (no plan
+    // in flight, or at rest); with a reason when the plan cannot provide one.
+    bool makeBrakingCorridor(traj_optimizer::InheritedCorridor &out, std::string &reason) const;
+
+    // Committed segment: the part of the executing plan a replan from
+    // plan_start_lookahead_ (p0) cannot avoid, from p0 to where the plan comes
+    // to rest (end E). Every search of that replan starts at E, so the fresh
+    // corridor holds E and joins the committed polytopes there: the committed
+    // segment followed by the new path is a feasible solution. E is where
+    // braking along the plan stops (S); a receding replan commits to the
+    // whole remainder instead, ending at its anchor N.
+    struct CommittedSegment
+    {
+        bool valid = false;
+        traj_optimizer::InheritedCorridor witness;
+        Eigen::Vector3d end{0.0, 0.0, 0.0};
+        // The plan sampled from p0 to E, for routes that run without the
+        // committed polytopes (their path then still starts at p0).
+        std::vector<openvdb::Vec3d> prefix;
+        std::string kind;
+    };
+    // Validate a witness against the current map (no uncertified voxel in its
+    // polytopes, E inside the last one) and fill `out`.
+    bool fillCommittedSegment(traj_optimizer::InheritedCorridor &&witness, const char *kind,
+                              CommittedSegment &out, std::string &reason) const;
+    // committed_ from plan_start_lookahead_ (braking); also shared with the
+    // global planner thread.
+    void refreshCommittedSegment();
+    // getPlanStartState into plan_start_lookahead_, then pos = E when the
+    // executing plan provides a committed segment.
+    bool getPlanStartWithCommitment(Eigen::Vector3d &pos, double &yaw);
+    bool startsAtCommittedEnd(const openvdb::Vec3d &p) const;
+    // `path` (starting at E) with the committed prefix p0..E in front;
+    // unchanged when it does not start at E. Shifts *split_index.
+    std::vector<openvdb::Vec3d> withCommittedPrefix(const std::vector<openvdb::Vec3d> &path,
+                                                    size_t *split_index = nullptr) const;
+    CommittedSegment committed_;  // local callback group only
+    mutable std::mutex committed_end_mtx_;
+    bool committed_end_valid_ = false;
+    Eigen::Vector3d committed_end_{0.0, 0.0, 0.0};
+    uint64_t committed_end_traj_id_ = 0;
+    // Root goal reachable mid-flight: the guidance tail past the progress
+    // floor has no hit and is not blocked, and a certified connect search
+    // from the plan start reaches the goal. Checked at most every
+    // goal_clear_check_period_ seconds.
+    bool rootGoalClearedInFlight(const SubgoalNode &leaf, const Eigen::Vector3d &plan_start_pos);
+    double goal_clear_check_period_ = 0.5;
+    double last_goal_clear_check_s_ = 0.0;
     bool executePreviewTrajectoryPlan(std::string_view log_prefix,
                                       const openvdb::Vec3d &plan_start_world,
                                       const std::vector<openvdb::Vec3d> &entry_exec_path_short,
@@ -734,7 +820,8 @@ private:
                                       const PreviewSegmentPlan &preview_plan,
                                       double start_yaw,
                                       bool allow_optimization,
-                                      PreviewTrajectoryExecutionResult &result);
+                                      PreviewTrajectoryExecutionResult &result,
+                                      bool inherit_corridor = false);
     PublishResult publishOptimizedPlanTrajectory(const traj_optimizer::OptimizedPlan &plan);
 
     void handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer);
@@ -826,16 +913,59 @@ private:
                                      std::vector<openvdb::Vec3d> &raw_path_out,
                                      std::vector<openvdb::Vec3d> &short_path_out,
                                      double *elapsed_ms_out = nullptr);
+    // What a line-of-sight test met, for diagnostics.
+    struct RayDiag
+    {
+        bool blocked = false;
+        openvdb::Coord blocker{0, 0, 0};
+        float blocker_logodds = 0.0f;
+        std::vector<openvdb::Coord> unknown; // voxels on the ray with no occupancy evidence
+    };
     bool rayTraceClearKnownOcc(const openvdb::Vec3d &sensor_world,
-                               const openvdb::Vec3d &target_world) const;
+                               const openvdb::Vec3d &target_world,
+                               RayDiag *diag = nullptr) const;
+    // geometry_ok / ray, when given, say which part of the test decided.
     bool isTargetClearableFromAnchor(const openvdb::Vec3d &anchor_body_world,
                                      const openvdb::Vec3d &target_world,
-                                     FovClearProfileKind profile_kind) const;
+                                     FovClearProfileKind profile_kind,
+                                     bool *geometry_ok = nullptr,
+                                     RayDiag *ray = nullptr) const;
     bool isTargetClearableFromAnchorYaw(const openvdb::Vec3d &anchor_body_world,
                                         const openvdb::Vec3d &target_world,
                                         FovClearProfileKind profile_kind,
                                         double psi_body,
-                                        bool check_horizontal) const;
+                                        bool check_horizontal,
+                                        bool *geometry_ok = nullptr,
+                                        RayDiag *ray = nullptr) const;
+
+    // [VisDiag] (log only): why a viewpoint the search certified is not
+    // visible when its visibility cell is built. The cell builder's test of
+    // one voxel, taken apart.
+    struct ViewpointCheck
+    {
+        bool logodds_known = false;
+        float logodds = 0.0f;
+        int inflate_val = 0;
+        bool geometry_ok = false;
+        RayDiag ray;
+        bool pass() const
+        {
+            return logodds_known && logodds <= 0.0f && inflate_val <= 0 && geometry_ok && !ray.blocked;
+        }
+    };
+    struct ViewpointSelectRecord
+    {
+        openvdb::Coord viewpoint{0, 0, 0};
+        openvdb::Vec3d target{0, 0, 0};
+        rclcpp::Time stamp;
+        bool pass = false;
+        std::vector<openvdb::Coord> ray_unknown;
+    };
+    mutable std::vector<ViewpointSelectRecord> viewpoint_select_records_;
+    ViewpointCheck checkViewpointByCellStandard(const openvdb::Vec3d &viewpoint,
+                                                const openvdb::Vec3d &target) const;
+    void recordViewpointSelection(const openvdb::Vec3d &viewpoint, const openvdb::Vec3d &target) const;
+    void diagnoseViewpointNotVisible(const openvdb::Vec3d &viewpoint, const openvdb::Vec3d &target) const;
     bool buildVisibilityAnchorCell(const openvdb::Vec3d &witness_viewpoint,
                                    const openvdb::Vec3d &target_world,
                                    traj_optimizer::VisibilityCell &cell_out) const;
@@ -861,6 +991,12 @@ private:
                                             const openvdb::Vec3d &window_end,
                                             FovClearProfileKind profile_kind,
                                             PreviewProgressWindow &window_out) const;
+    bool fillPreviewProgressWindow(const openvdb::Vec3d &anchor_viewpoint,
+                                   const std::vector<openvdb::Vec3d> &window_path,
+                                   const openvdb::Coord &start_ijk,
+                                   const openvdb::Coord &end_ijk,
+                                   FovClearProfileKind profile_kind,
+                                   PreviewProgressWindow &window_out) const;
     bool findFreshCertifiedWindowJump(const openvdb::Vec3d &anchor_viewpoint,
                                       const std::vector<openvdb::Vec3d> &guidance_path,
                                       const openvdb::Vec3d &window_start,
@@ -884,7 +1020,9 @@ private:
                                           const PreviewSegmentPlan &next_preview,
                                           double start_yaw,
                                           bool allow_optimization,
-                                          const char *log_prefix);
+                                          const char *log_prefix,
+                                          bool inherit_corridor = false,
+                                          bool *anchor_cell_unavailable = nullptr);
     void promotePreviewAnchorWithoutExtension(SubgoalNode &leaf,
                                               VisLayer layer,
                                               const openvdb::Vec3d &promoted_anchor,

@@ -38,6 +38,15 @@
 
 namespace sfc_gen
 {
+    // Where convexCover gave up: the seed FIRI could not separate.
+    struct CoverFailure
+    {
+        Eigen::Vector3d a = Eigen::Vector3d::Zero();
+        Eigen::Vector3d b = Eigen::Vector3d::Zero();
+        int pathIndex = -1;   // the chunk lies on path[pathIndex - 1] -> path[pathIndex]
+        bool gapCell = false; // the seed was the junction point a (gap cell)
+        Eigen::Matrix<double, 6, 4> bd = Eigen::Matrix<double, 6, 4>::Zero();
+    };
 
     inline void convexCover(const std::vector<Eigen::Vector3d> &path,
                             const std::vector<Eigen::Vector3d> &points,
@@ -47,7 +56,8 @@ namespace sfc_gen
                             const double &range,
                             std::vector<Eigen::MatrixX4d> &hpolys,
                             const double eps = 1.0e-6,
-                            const double box_half = 0.0)
+                            const double box_half = 0.0,
+                            CoverFailure *failure = nullptr)
     {
         hpolys.clear();
         const int n = path.size();
@@ -106,6 +116,10 @@ namespace sfc_gen
                                               : firi::firi(bd, pc, a, b, hp, 4, 1.0e-6);
             if (!hp_ok)
             {
+                if (failure != nullptr)
+                {
+                    *failure = CoverFailure{a, b, i, false, bd};
+                }
                 hpolys.clear();
                 return;
             }
@@ -121,6 +135,10 @@ namespace sfc_gen
                                             : firi::firi(bd, pc, a, a, gap, 1, 1.0e-6);
                     if (!gap_ok)
                     {
+                        if (failure != nullptr)
+                        {
+                            *failure = CoverFailure{a, a, i, true, bd};
+                        }
                         hpolys.clear();
                         return;
                     }

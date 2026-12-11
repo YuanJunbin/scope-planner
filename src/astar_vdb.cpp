@@ -3,6 +3,7 @@
 
 #include "../include/astar_vdb.hpp"
 #include "../include/n26_edge.hpp"
+#include "../include/path_shorten.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -455,6 +456,23 @@ void Astar::backtrack(int end_index)
         path_nodes_.push_back(nodes_[idx].ijk);
     }
     std::reverse(path_nodes_.begin(), path_nodes_.end());
+}
+
+void Astar::pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out)
+{
+    sparse_path_out.clear();
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const std::vector<openvdb::Coord> sparse = path_shorten::greedy(
+        path_nodes_,
+        [this](const openvdb::Coord &a, const openvdb::Coord &b)
+        {
+            return map_manager_->segment_clear_of_grown_inflated_index(
+                a, b, corridor_cube_growth_ + path_shorten::kTouchPad);
+        });
+    for (const openvdb::Coord &c : sparse)
+    {
+        sparse_path_out.push_back(tf->indexToWorld(c));
+    }
 }
 
 void Astar::pathShorten(std::vector<openvdb::Vec3d> &sparse_path_out)

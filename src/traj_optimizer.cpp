@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <unistd.h>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -1323,7 +1324,8 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                  double start_yaw,
                                  double goal_yaw,
                                  OptimizedPlan &plan_out,
-                                 DebugInfo *debug_out) const
+                                 DebugInfo *debug_out,
+                                 const InheritedCorridor *inherited) const
 {
     plan_out.clear();
 
@@ -1411,7 +1413,21 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
 
     stage_t = clock::now();
     openvdb::CoordBBox local_bbox;
-    const bool bbox_ok = computeLocalBBoxFromPath(path_eigen, local_bbox);
+    // The box also covers an inherited corridor head, which follows the
+    // executing plan rather than the path.
+    std::vector<Eigen::Vector3d> bbox_points = path_eigen;
+    if (inherited != nullptr)
+    {
+        for (const Eigen::MatrixX4d &h : inherited->polytopes)
+        {
+            Eigen::Matrix3Xd verts;
+            if (geo_utils::enumerateVs(h, verts))
+            {
+                for (int k = 0; k < verts.cols(); ++k) bbox_points.push_back(verts.col(k));
+            }
+        }
+    }
+    const bool bbox_ok = computeLocalBBoxFromPath(bbox_points, local_bbox);
     t_bbox_ms = ms_since(stage_t);
     if (!bbox_ok)
     {
@@ -1428,7 +1444,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
         diag_snap->source = "path";
     }
     const size_t raw_inflated_points = inflated_points.size();
-    inflated_points = filterPointsNearPath(path_eigen, inflated_points, corridor_range_);
+    inflated_points = filterPointsNearPath(path_eigen, inflated_points, obstacleKeepRadius());
     const size_t filtered_center_points = inflated_points.size();
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
@@ -1462,7 +1478,8 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
 
     stage_t = clock::now();
     gcopter::GCOPTER_PolytopeSFC::PolyhedraH corridor;
-    const bool corridor_ok = buildCorridor(path_eigen, local_bbox, inflated_points, corridor);
+    size_t fresh_before_shortcut = 0;
+    const bool corridor_ok = buildCorridor(path_eigen, local_bbox, inflated_points, corridor, &fresh_before_shortcut);
     t_corridor_ms = ms_since(stage_t);
     if (!corridor_ok)
     {
@@ -1499,13 +1516,62 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
         return false;
     }
 
+    // Committed segment (InheritedCorridor): the executing plan from the
+    // start to its end E, in its own polytopes. The path starts at E, so the
+    // fresh corridor's first polytope holds E and the two join there: the
+    // committed segment followed by the path is a feasible solution.
+    BoundaryState start = start_state;
+    gcopter::SetupOptions setup_options;
+    setup_options.positionMargin = position_margin_;
+    JoinDiag join_diag;
+    if (inherited != nullptr)
+    {
+        initJoinDiag(join_diag, "path", *inherited, path_eigen);
+        setJoinFresh(join_diag, corridor, fresh_before_shortcut);
+        std::string reason;
+        if (!checkCommittedJunction(*inherited, path_eigen.front(), corridor.front(), reason))
+        {
+            setJoinNext(join_diag, "rejected (" + reason + ")", nullptr);
+            logJoinDiag(join_diag);
+            if (debug_out != nullptr)
+            {
+                debug_out->witness_rejected = true;
+                debug_out->witness_reason = reason;
+            }
+            RCLCPP_WARN(node_handle_->get_logger(), "[TrajOpt][Committed] path: rejected: %s | %s", reason.c_str(),
+                        inherited->note.c_str());
+            plan_out.clear();
+            return false;
+        }
+        setJoinNext(join_diag, "fresh 0/" + std::to_string(corridor.size()) + " at the committed end",
+                    &corridor.front());
+        logJoinDiag(join_diag);
+        gcopter::GCOPTER_PolytopeSFC::PolyhedraH joined = inherited->polytopes;
+        joined.insert(joined.end(), corridor.begin(), corridor.end());
+        corridor = std::move(joined);
+        start = inherited->start;
+        const bool use_head = inherit_initial_guess_ &&
+                              inherited->pieces.size() == static_cast<Eigen::Index>(inherited->polytopes.size());
+        if (use_head)
+        {
+            setup_options.initialHead.pieces = inherited->pieces;
+            setup_options.initialHead.points = inherited->knots;
+            setup_options.initialHead.times = inherited->times;
+        }
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[TrajOpt][Committed] path: %zu committed polytope(s) + %zu fresh | %s | start [%.2f, %.2f, %.2f] "
+                    "v=%.2f | witness excess %.4f m | initial guess %s",
+                    inherited->polytopes.size(), corridor.size() - inherited->polytopes.size(),
+                    inherited->note.c_str(), start.pos.x(), start.pos.y(), start.pos.z(), start.vel.norm(),
+                    inherited->witness_excess, use_head ? "committed" : "shortest path");
+    }
+
     stage_t = clock::now();
     gcopter::GCOPTER_PolytopeSFC optimizer;
-    const Eigen::Matrix3d initial_pva = makeBoundaryPVA(start_state);
+    const Eigen::Matrix3d initial_pva = makeBoundaryPVA(start);
     const Eigen::Matrix3d terminal_pva = makeBoundaryPVA(goal_state);
     const double length_per_piece =
         (length_per_piece_ > 0.0) ? length_per_piece_ : std::numeric_limits<double>::infinity();
-    const gcopter::SetupOptions setup_options;
 
     if (plan_out.corridor_snapshot)
     {
@@ -1546,7 +1612,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                  path_eigen,
                                  inflated_points,
                                  corridor,
-                                 start_state,
+                                 start,
                                  goal_state,
                                  start_yaw,
                                  goal_yaw,
@@ -1575,6 +1641,9 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
     const double opt_cost = optimizer.optimize(traj, yaw_knots, rel_cost_tol_);
     const gcopter::DebugSnapshot debug_snapshot = optimizer.getDebugSnapshot();
     t_optimize_ms = ms_since(stage_t);
+    reportBadOptimization("path", initial_pva, terminal_pva, corridor, length_per_piece, start_yaw,
+                          goal_yaw, setup_options, traj, yaw_knots, debug_snapshot, opt_cost, t_optimize_ms,
+                          &start, inherited != nullptr ? &join_diag : nullptr);
     if (!std::isfinite(opt_cost) || traj.getPieceNum() <= 0)
     {
         plan_out.clear();
@@ -1599,7 +1668,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                 timing.str().c_str(),
                                 path_eigen,
                                 corridor,
-                                start_state,
+                                start,
                                 goal_state,
                                 start_yaw,
                                 goal_yaw,
@@ -1617,7 +1686,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                  path_eigen,
                                  inflated_points,
                                  corridor,
-                                 start_state,
+                                 start,
                                  goal_state,
                                  start_yaw,
                                  goal_yaw,
@@ -1645,6 +1714,10 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
     const Eigen::VectorXd durs = traj.getDurations();
     plan_out.piece_durations.assign(durs.data(), durs.data() + durs.size());
     plan_out.yaw_knots.assign(yaw_knots.data(), yaw_knots.data() + yaw_knots.size());
+    plan_out.corridor = corridor;
+    plan_out.piece_poly.assign(debug_snapshot.hPolyIdx.data(),
+                               debug_snapshot.hPolyIdx.data() + debug_snapshot.hPolyIdx.size());
+    plan_out.cell_types = debug_snapshot.cellTypes;
 
     fillDebugInfo(debug_out, path_eigen, local_bbox, inflated_points, corridor);
 
@@ -1669,7 +1742,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                             timing.str().c_str(),
                             path_eigen,
                             corridor,
-                            start_state,
+                            start,
                             goal_state,
                             start_yaw,
                             goal_yaw,
@@ -1691,7 +1764,7 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                         path_eigen,
                                         inflated_points,
                                         corridor,
-                                        start_state,
+                                        start,
                                         goal_state,
                                         start_yaw,
                                         goal_yaw,
@@ -1830,7 +1903,7 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
         diag_snap->source = "stitched";
     }
     const size_t raw_inflated_points = inflated_points.size();
-    inflated_points = filterPointsNearPath(path_eigen, inflated_points, corridor_range_);
+    inflated_points = filterPointsNearPath(path_eigen, inflated_points, obstacleKeepRadius());
     const size_t filtered_center_points = inflated_points.size();
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
@@ -1940,6 +2013,7 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
         (length_per_piece_ > 0.0) ? length_per_piece_ : std::numeric_limits<double>::infinity();
 
     gcopter::SetupOptions setup_options;
+    setup_options.positionMargin = position_margin_;
     setup_options.seamAnchor.enabled = true;
     setup_options.seamAnchor.splitPolyIndex = static_cast<int>(corridor1.size());
     setup_options.seamAnchor.position = path_eigen[split_index];
@@ -2016,6 +2090,9 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     const double opt_cost = optimizer.optimize(traj, yaw_knots, rel_cost_tol_);
     const gcopter::DebugSnapshot debug_snapshot = optimizer.getDebugSnapshot();
     t_optimize_ms = ms_since(stage_t);
+    reportBadOptimization("stitched", initial_pva, terminal_pva, corridor, length_per_piece, start_yaw,
+                          goal_yaw, setup_options, traj, yaw_knots, debug_snapshot, opt_cost, t_optimize_ms,
+                          &start_state);
     if (!std::isfinite(opt_cost) || traj.getPieceNum() <= 0)
     {
         plan_out.clear();
@@ -2087,6 +2164,10 @@ bool TrajOptimizer::optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path
     const Eigen::VectorXd durs = traj.getDurations();
     plan_out.piece_durations.assign(durs.data(), durs.data() + durs.size());
     plan_out.yaw_knots.assign(yaw_knots.data(), yaw_knots.data() + yaw_knots.size());
+    plan_out.corridor = corridor;
+    plan_out.piece_poly.assign(debug_snapshot.hPolyIdx.data(),
+                               debug_snapshot.hPolyIdx.data() + debug_snapshot.hPolyIdx.size());
+    plan_out.cell_types = debug_snapshot.cellTypes;
     // seamPieceIndex is the *first* piece index of the post-seam segment.
     // The seam (vp1 anchor) therefore lives at the end of piece
     // (seamPieceIndex - 1), i.e. at the sum of the first seamPieceIndex
@@ -2192,12 +2273,20 @@ bool TrajOptimizer::loadParameters()
     };
 
     param_set("traj_opt.corridor_progress", 1.0, corridor_progress_);
-    param_set("traj_opt.corridor_range", 1.5, corridor_range_);
+    param_set("traj_opt.corridor_range", 1.0, corridor_range_);
     param_set("diag.certified_check", true, diag_certified_check_);
     param_set("traj_opt.center_only_diagonal_sides", false, center_only_diagonal_sides_);
     param_set("traj_opt.box_obstacles", true, box_obstacles_);
-    param_set("traj_opt.box_obstacle_tolerance", 1.0e-3, box_obstacle_tolerance_);
-    param_set("traj_opt.corridor_padding_vox", 2, corridor_padding_vox_);
+    param_set("traj_opt.box_obstacle_tolerance", -1.0e-3, box_obstacle_tolerance_);
+    param_set("traj_opt.inherit_initial_guess", true, inherit_initial_guess_);
+    param_set("traj_opt.brake_acc", 3.0, brake_acc_);
+    param_set("traj_opt.brake_time_margin", 1.2, brake_time_margin_);
+    param_set("traj_opt.brake_min_speed", 0.05, brake_min_speed_);
+    param_set("traj_opt.bad_dump_dir", std::string("/tmp/scope_bad_opt"), bad_dump_dir_);
+    param_set("traj_opt.bad_corridor_tol", 0.01, bad_corridor_tol_);
+    param_set("traj_opt.dump_all", false, dump_all_);
+    param_set("traj_opt.position_margin", 3.0e-3, position_margin_);
+    param_set("traj_opt.bad_limit_ratio", 1.1, bad_limit_ratio_);
     param_set("traj_opt.strict_traj", false, strict_traj_);
     param_set("traj_opt.snapshot.enable", false, snapshot_enable_);
     param_set("traj_opt.snapshot.dir",
@@ -2295,6 +2384,23 @@ std::vector<Eigen::Vector3d> TrajOptimizer::convertPath(
     return out;
 }
 
+double TrajOptimizer::obstacleCubeGrowth() const
+{
+    return box_obstacles_ ? std::max(-box_obstacle_tolerance_, 0.0) : 0.0;
+}
+
+double TrajOptimizer::obstacleKeepRadius() const
+{
+    const auto tf = map_manager_->get_grid_transform();
+    const double half = tf ? 0.5 * tf->voxelSize()[0] : 0.0;
+    return corridor_range_ + half + std::max(-box_obstacle_tolerance_, 0.0);
+}
+
+// The obstacle box of a corridor build: every voxel whose (grown) cube can
+// reach a FIRI region. A region is a path chunk's AABB (or a connector seed)
+// padded by corridor_range_, so a cube reaches it only if its centre lies
+// within corridor_range_ + cube half-extent of the points' AABB. The FIRI
+// regions therefore never touch the box faces, and nothing outside matters.
 bool TrajOptimizer::computeLocalBBoxFromPath(const std::vector<Eigen::Vector3d> &path_world,
                                              openvdb::CoordBBox &bbox_out) const
 {
@@ -2304,29 +2410,21 @@ bool TrajOptimizer::computeLocalBBoxFromPath(const std::vector<Eigen::Vector3d> 
         return false;
     }
 
-    const auto world_to_coord = [&](const Eigen::Vector3d &p)
-    {
-        const openvdb::Vec3d ijk = tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z()));
-        return openvdb::Coord::round(ijk);
-    };
-
-    bbox_out = openvdb::CoordBBox(world_to_coord(path_world.front()),
-                                  world_to_coord(path_world.front()));
+    Eigen::Vector3d lo = path_world.front(), hi = path_world.front();
     for (const auto &p : path_world)
     {
-        bbox_out.expand(world_to_coord(p));
+        lo = lo.cwiseMin(p);
+        hi = hi.cwiseMax(p);
     }
-
-    const openvdb::Vec3d voxel_size = tf->voxelSize();
-    const double voxel_size_max = std::max({std::abs(voxel_size.x()),
-                                            std::abs(voxel_size.y()),
-                                            std::abs(voxel_size.z()),
-                                            1.0e-6});
-    const int pad_vox = std::max(
-        corridor_padding_vox_,
-        static_cast<int>(std::ceil(corridor_range_ / voxel_size_max)));
-    bbox_out.expand(openvdb::Coord(pad_vox, pad_vox, pad_vox));
-
+    const Eigen::Vector3d reach = Eigen::Vector3d::Constant(obstacleKeepRadius());
+    lo -= reach;
+    hi += reach;
+    const openvdb::Vec3d ilo = tf->worldToIndex(openvdb::Vec3d(lo.x(), lo.y(), lo.z()));
+    const openvdb::Vec3d ihi = tf->worldToIndex(openvdb::Vec3d(hi.x(), hi.y(), hi.z()));
+    bbox_out = openvdb::CoordBBox(openvdb::Coord::floor(ilo),
+                                  openvdb::Coord(static_cast<int>(std::ceil(ihi.x())),
+                                                 static_cast<int>(std::ceil(ihi.y())),
+                                                 static_cast<int>(std::ceil(ihi.z()))));
     return true;
 }
 
@@ -2400,11 +2498,12 @@ bool TrajOptimizer::buildMotionCorridor(const std::vector<Eigen::Vector3d> &path
                                         const openvdb::CoordBBox &bbox,
                                         const std::vector<Eigen::Vector3d> &inflated_points,
                                         std::vector<CorridorCell> &cells_out,
-                                        bool do_shortcut) const
+                                        bool do_shortcut,
+                                        size_t *before_shortcut) const
 {
     cells_out.clear();
     gcopter::GCOPTER_PolytopeSFC::PolyhedraH corridor_out;
-    if (!buildCorridor(path_world, bbox, inflated_points, corridor_out))
+    if (!buildCorridor(path_world, bbox, inflated_points, corridor_out, before_shortcut))
     {
         return false;
     }
@@ -2527,7 +2626,9 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
                                              OptimizedPlan &plan_out,
                                              DebugInfo *debug_out,
                                              const std::vector<Eigen::Vector3d> *inflated_voxel_centers,
-                                             const std::vector<Eigen::Vector3d> *center_only_voxels) const
+                                             const std::vector<Eigen::Vector3d> *center_only_voxels,
+                                             const gcopter::InitialHead *initial_head,
+                                             const JoinDiag *join) const
 {
     plan_out.clear();
     using clock = std::chrono::steady_clock;
@@ -2567,6 +2668,7 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
         (length_per_piece_ > 0.0) ? length_per_piece_ : std::numeric_limits<double>::infinity();
 
     gcopter::SetupOptions setup_options;
+    setup_options.positionMargin = position_margin_;
     setup_options.cellMeta.reserve(corridor_seq.cells.size());
     for (const auto &cell : corridor_seq.cells)
     {
@@ -2581,6 +2683,10 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
     setup_options.observationCellIndex = observation_hint.cell_index;
     setup_options.observationYaw = observation_hint.yaw_ref;
     setup_options.observationYawWeight = observation_hint.yaw_weight;
+    if (initial_head != nullptr)
+    {
+        setup_options.initialHead = *initial_head;
+    }
 
     auto stage_t = clock::now();
     if (plan_out.corridor_snapshot)
@@ -2649,6 +2755,9 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
     const double opt_cost = optimizer.optimize(traj, yaw_knots, rel_cost_tol_);
     const gcopter::DebugSnapshot debug_snapshot = optimizer.getDebugSnapshot();
     t_optimize_ms = ms_since(stage_t);
+    reportBadOptimization("seq", initial_pva, terminal_pva, corridor, length_per_piece, start_yaw,
+                          goal_yaw, setup_options, traj, yaw_knots, debug_snapshot, opt_cost, t_optimize_ms,
+                          &start_state, join);
     if (!std::isfinite(opt_cost) || traj.getPieceNum() <= 0)
     {
         fillDebugInfo(debug_out, full_path_world, bbox, inflated_points, corridor_seq);
@@ -2720,6 +2829,10 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
     const Eigen::VectorXd durs = traj.getDurations();
     plan_out.piece_durations.assign(durs.data(), durs.data() + durs.size());
     plan_out.yaw_knots.assign(yaw_knots.data(), yaw_knots.data() + yaw_knots.size());
+    plan_out.corridor = corridor;
+    plan_out.piece_poly.assign(debug_snapshot.hPolyIdx.data(),
+                               debug_snapshot.hPolyIdx.data() + debug_snapshot.hPolyIdx.size());
+    plan_out.cell_types = debug_snapshot.cellTypes;
     // observationKnotIndex is the knot index at which the observation
     // anchor (vp1 equivalent) lives. That knot sits at the end of piece
     // (observationKnotIndex - 1), i.e. at the sum of the first
@@ -2815,7 +2928,8 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
                                                   double goal_yaw,
                                                   const ObservationHint &observation_hint,
                                                   OptimizedPlan &plan_out,
-                                                  DebugInfo *debug_out) const
+                                                  DebugInfo *debug_out,
+                                                  const InheritedCorridor *inherited) const
 {
     plan_out.clear();
     if (!initialized_ || !node_handle_ || !map_manager_ || !visibility_cell.valid)
@@ -2836,8 +2950,24 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         full_path.insert(full_path.end(), path_out.begin() + 1, path_out.end());
     }
 
+    // The box also covers an inherited corridor head, which follows the
+    // executing plan rather than path_in.
+    std::vector<Eigen::Vector3d> bbox_points = full_path;
+    // The connector cells grow from the visibility-cell seed.
+    bbox_points.push_back(visibility_cell.center);
+    if (inherited != nullptr)
+    {
+        for (const Eigen::MatrixX4d &h : inherited->polytopes)
+        {
+            Eigen::Matrix3Xd verts;
+            if (geo_utils::enumerateVs(h, verts))
+            {
+                for (int k = 0; k < verts.cols(); ++k) bbox_points.push_back(verts.col(k));
+            }
+        }
+    }
     openvdb::CoordBBox local_bbox;
-    if (!computeLocalBBoxFromPath(full_path, local_bbox))
+    if (!computeLocalBBoxFromPath(bbox_points, local_bbox))
     {
         return false;
     }
@@ -2855,7 +2985,7 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
     // polyline so their obstacle points survive the pre-cull.
     std::vector<Eigen::Vector3d> filter_path = full_path;
     filter_path.push_back(visibility_cell.center);
-    inflated_points = filterPointsNearPath(filter_path, inflated_points, corridor_range_);
+    inflated_points = filterPointsNearPath(filter_path, inflated_points, obstacleKeepRadius());
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
     const double voxel_size = tf->voxelSize()[0];
@@ -2877,23 +3007,8 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         plan_out.corridor_snapshot = diag_snap;
     }
 
-    std::vector<CorridorCell> in_cells;
-    if (!buildMotionCorridor(path_in, local_bbox, inflated_points, in_cells, true))
-    {
-        fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, CorridorSequence{});
-        return false;
-    }
-
     std::vector<CorridorCell> out_cells;
-    if (!buildMotionCorridor(path_out, local_bbox, inflated_points, out_cells, true))
-    {
-        fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, CorridorSequence{});
-        return false;
-    }
-
-    double entry_radius = -1.0;
-    double exit_radius = -1.0;
-    if (in_cells.empty() || out_cells.empty())
+    if (!buildMotionCorridor(path_out, local_bbox, inflated_points, out_cells, true) || out_cells.empty())
     {
         fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, CorridorSequence{});
         return false;
@@ -2906,92 +3021,198 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         (visibility_cell.chebyshev_radius < 2.0 * visibility_overlap_min_radius_)
             ? std::min(visibility_overlap_min_radius_, 0.01)
             : visibility_overlap_min_radius_;
-    bool entry_ok = checkAdjacentOverlapThickness(in_cells.back().hpoly, visibility_cell.hpoly, entry_radius, overlap_min);
-    bool exit_ok = checkAdjacentOverlapThickness(visibility_cell.hpoly, out_cells.front().hpoly, exit_radius, overlap_min);
 
-    std::optional<CorridorCell> entry_connector;
-    std::optional<CorridorCell> exit_connector;
-
-    if (!entry_ok)
+    // in_cells -> [entry connector] -> visibility cell -> [exit connector]
+    // -> out_cells. False if an overlap stays too thin after the connector
+    // attempt; corridor_seq is still filled for debugging.
+    double entry_radius = -1.0;
+    double exit_radius = -1.0;
+    bool has_entry_connector = false;
+    bool has_exit_connector = false;
+    const auto assemble = [&](const std::vector<CorridorCell> &in_cells, CorridorSequence &corridor_seq) -> bool
     {
-        CorridorCell connector;
-        double motion_gap_radius = -1.0;
-        double vis_gap_radius = -1.0;
-        if (buildConnectorCell(visibility_cell.center, local_bbox, inflated_points, connector) &&
-            checkAdjacentOverlapThickness(in_cells.back().hpoly, connector.hpoly, motion_gap_radius, overlap_min) &&
-            checkAdjacentOverlapThickness(connector.hpoly, visibility_cell.hpoly, vis_gap_radius, overlap_min))
-        {
-            entry_connector = std::move(connector);
-            entry_ok = true;
-            entry_radius = std::min(motion_gap_radius, vis_gap_radius);
-        }
-    }
+        entry_radius = -1.0;
+        exit_radius = -1.0;
+        bool entry_ok =
+            checkAdjacentOverlapThickness(in_cells.back().hpoly, visibility_cell.hpoly, entry_radius, overlap_min);
+        bool exit_ok =
+            checkAdjacentOverlapThickness(visibility_cell.hpoly, out_cells.front().hpoly, exit_radius, overlap_min);
 
-    if (!exit_ok)
-    {
-        CorridorCell connector;
-        double vis_gap_radius = -1.0;
-        double motion_gap_radius = -1.0;
-        if (buildConnectorCell(visibility_cell.center, local_bbox, inflated_points, connector) &&
-            checkAdjacentOverlapThickness(visibility_cell.hpoly, connector.hpoly, vis_gap_radius, overlap_min) &&
-            checkAdjacentOverlapThickness(connector.hpoly, out_cells.front().hpoly, motion_gap_radius, overlap_min))
-        {
-            exit_connector = std::move(connector);
-            exit_ok = true;
-            exit_radius = std::min(vis_gap_radius, motion_gap_radius);
-        }
-    }
+        std::optional<CorridorCell> entry_connector;
+        std::optional<CorridorCell> exit_connector;
 
+        if (!entry_ok)
+        {
+            CorridorCell connector;
+            double motion_gap_radius = -1.0;
+            double vis_gap_radius = -1.0;
+            if (buildConnectorCell(visibility_cell.center, local_bbox, inflated_points, connector) &&
+                checkAdjacentOverlapThickness(in_cells.back().hpoly, connector.hpoly, motion_gap_radius, overlap_min) &&
+                checkAdjacentOverlapThickness(connector.hpoly, visibility_cell.hpoly, vis_gap_radius, overlap_min))
+            {
+                entry_connector = std::move(connector);
+                entry_ok = true;
+                entry_radius = std::min(motion_gap_radius, vis_gap_radius);
+            }
+        }
+
+        if (!exit_ok)
+        {
+            CorridorCell connector;
+            double vis_gap_radius = -1.0;
+            double motion_gap_radius = -1.0;
+            if (buildConnectorCell(visibility_cell.center, local_bbox, inflated_points, connector) &&
+                checkAdjacentOverlapThickness(visibility_cell.hpoly, connector.hpoly, vis_gap_radius, overlap_min) &&
+                checkAdjacentOverlapThickness(connector.hpoly, out_cells.front().hpoly, motion_gap_radius, overlap_min))
+            {
+                exit_connector = std::move(connector);
+                exit_ok = true;
+                exit_radius = std::min(vis_gap_radius, motion_gap_radius);
+            }
+        }
+
+        corridor_seq.cells.clear();
+        corridor_seq.cells.reserve(in_cells.size() +
+                                   (entry_connector ? 1 : 0) +
+                                   1 +
+                                   (exit_connector ? 1 : 0) +
+                                   out_cells.size());
+        corridor_seq.cells.insert(corridor_seq.cells.end(), in_cells.begin(), in_cells.end());
+        if (entry_connector)
+        {
+            corridor_seq.cells.push_back(*entry_connector);
+        }
+
+        CorridorCell visibility_seq_cell;
+        visibility_seq_cell.hpoly = visibility_cell.hpoly;
+        visibility_seq_cell.type = CorridorCellType::VISIBILITY;
+        visibility_seq_cell.locked = true;
+        visibility_seq_cell.min_pieces = std::max(visibility_min_pieces_, 2);
+        corridor_seq.cells.push_back(visibility_seq_cell);
+
+        if (exit_connector)
+        {
+            corridor_seq.cells.push_back(*exit_connector);
+        }
+        corridor_seq.cells.insert(corridor_seq.cells.end(), out_cells.begin(), out_cells.end());
+        has_entry_connector = entry_connector.has_value();
+        has_exit_connector = exit_connector.has_value();
+        return entry_ok && exit_ok;
+    };
+
+    // Corridor into the visibility cell. With a committed segment, path_in
+    // starts at its end E: the committed polytopes, then the fresh corridor
+    // along path_in (its first polytope holds E), then the cell.
+    BoundaryState start = start_state;
     CorridorSequence corridor_seq;
-    corridor_seq.cells.reserve(in_cells.size() +
-                               (entry_connector ? 1 : 0) +
-                               1 +
-                               (exit_connector ? 1 : 0) +
-                               out_cells.size());
-    corridor_seq.cells.insert(corridor_seq.cells.end(), in_cells.begin(), in_cells.end());
-    if (entry_connector)
+    std::vector<CorridorCell> in_cells;
+    bool assembled = false;
+    gcopter::InitialHead initial_head;
+    bool use_initial_head = false;
+    JoinDiag join_diag;
+    if (inherited != nullptr)
     {
-        corridor_seq.cells.push_back(*entry_connector);
+        initJoinDiag(join_diag, "viscell", *inherited, path_in);
+        std::string reason;
+        std::vector<CorridorCell> fresh_cells;
+        size_t fresh_before = 0;
+        if (!buildMotionCorridor(path_in, local_bbox, inflated_points, fresh_cells, true, &fresh_before) ||
+            fresh_cells.empty())
+        {
+            reason = "no fresh corridor from the committed end";
+        }
+        else
+        {
+            std::vector<Eigen::MatrixX4d> polys;
+            for (const CorridorCell &c : fresh_cells) polys.push_back(c.hpoly);
+            setJoinFresh(join_diag, polys, fresh_before);
+            if (checkCommittedJunction(*inherited, path_in.front(), fresh_cells.front().hpoly, reason))
+            {
+                for (const Eigen::MatrixX4d &h : inherited->polytopes)
+                {
+                    CorridorCell cell;
+                    cell.hpoly = h;
+                    in_cells.push_back(std::move(cell));
+                }
+                in_cells.insert(in_cells.end(), fresh_cells.begin(), fresh_cells.end());
+                setJoinNext(join_diag, "fresh 0/" + std::to_string(fresh_cells.size()) + " at the committed end",
+                            &fresh_cells.front().hpoly);
+                assembled = assemble(in_cells, corridor_seq);
+                if (!assembled)
+                {
+                    reason = "fresh corridor from the committed end does not reach the visibility cell";
+                }
+            }
+        }
+        if (!assembled)
+        {
+            setJoinNext(join_diag, "rejected (" + reason + ")", nullptr);
+            logJoinDiag(join_diag);
+            if (debug_out != nullptr)
+            {
+                debug_out->witness_rejected = true;
+                debug_out->witness_reason = reason;
+            }
+            RCLCPP_WARN(node_handle_->get_logger(), "[TrajOpt][Committed] viscell: rejected: %s | %s",
+                        reason.c_str(), inherited->note.c_str());
+            fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, corridor_seq);
+            return false;
+        }
+        logJoinDiag(join_diag);
+        start = inherited->start;
+        use_initial_head = inherit_initial_guess_ &&
+                           inherited->pieces.size() == static_cast<Eigen::Index>(inherited->polytopes.size());
+        if (use_initial_head)
+        {
+            initial_head.pieces = inherited->pieces;
+            initial_head.points = inherited->knots;
+            initial_head.times = inherited->times;
+        }
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[TrajOpt][Committed] viscell: %zu committed polytope(s) + %zu fresh | %s | start [%.2f, %.2f, "
+                    "%.2f] v=%.2f | witness excess %.4f m | initial guess %s (%ld pieces)",
+                    inherited->polytopes.size(), in_cells.size() - inherited->polytopes.size(),
+                    inherited->note.c_str(), start.pos.x(), start.pos.y(), start.pos.z(), start.vel.norm(),
+                    inherited->witness_excess, use_initial_head ? "committed" : "shortest path",
+                    static_cast<long>(inherited->times.size()));
     }
-
-    CorridorCell visibility_seq_cell;
-    visibility_seq_cell.hpoly = visibility_cell.hpoly;
-    visibility_seq_cell.type = CorridorCellType::VISIBILITY;
-    visibility_seq_cell.locked = true;
-    visibility_seq_cell.min_pieces = std::max(visibility_min_pieces_, 2);
-    corridor_seq.cells.push_back(visibility_seq_cell);
-
-    if (exit_connector)
+    if (!assembled)
     {
-        corridor_seq.cells.push_back(*exit_connector);
-    }
-    corridor_seq.cells.insert(corridor_seq.cells.end(), out_cells.begin(), out_cells.end());
-
-    if (!entry_ok || !exit_ok)
-    {
-        fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, corridor_seq);
-        RCLCPP_WARN(node_handle_->get_logger(),
-                    "[TrajOpt][Seq] visibility-cell overlap too thin after connector attempt | entry_r=%.3f exit_r=%.3f min=%.3f entry_conn=%d exit_conn=%d",
-                    entry_radius,
-                    exit_radius,
-                    visibility_overlap_min_radius_,
-                    static_cast<int>(entry_connector.has_value()),
-                    static_cast<int>(exit_connector.has_value()));
-        return false;
+        if (!buildMotionCorridor(path_in, local_bbox, inflated_points, in_cells, true))
+        {
+            in_cells.clear();
+        }
+        if (in_cells.empty())
+        {
+            fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, CorridorSequence{});
+            return false;
+        }
+        if (!assemble(in_cells, corridor_seq))
+        {
+            fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, corridor_seq);
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[TrajOpt][Seq] visibility-cell overlap too thin after connector attempt | entry_r=%.3f exit_r=%.3f min=%.3f entry_conn=%d exit_conn=%d",
+                        entry_radius,
+                        exit_radius,
+                        visibility_overlap_min_radius_,
+                        static_cast<int>(has_entry_connector),
+                        static_cast<int>(has_exit_connector));
+            return false;
+        }
     }
 
     ObservationHint resolved_hint = observation_hint;
     if (resolved_hint.cell_index < 0)
     {
         resolved_hint.cell_index =
-            static_cast<int>(in_cells.size() + (entry_connector ? 1 : 0));
+            static_cast<int>(in_cells.size() + (has_entry_connector ? 1 : 0));
     }
 
     return optimizeCorridorSequence(full_path,
                                     local_bbox,
                                     inflated_points,
                                     corridor_seq,
-                                    start_state,
+                                    start,
                                     goal_state,
                                     start_yaw,
                                     goal_yaw,
@@ -2999,13 +3220,860 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
                                     plan_out,
                                     debug_out,
                                     &inflated_voxel_centers,
-                                    &center_only_voxels);
+                                    &center_only_voxels,
+                                    use_initial_head ? &initial_head : nullptr,
+                                    inherited != nullptr ? &join_diag : nullptr);
+}
+
+namespace
+{
+// Braking time warp sigma(t) = t0 + T * brakeWarp(t / T): sigma' = 1 - S(u)
+// with S the quintic smoothstep 6u^5 - 15u^4 + 10u^3, so the curve keeps
+// its position, velocity, acceleration and jerk at t0 and stops (v = a =
+// j = 0) at t = T, after T/2 of plan time.
+double brakeWarp(double u)
+{
+    const double u2 = u * u;
+    const double u4 = u2 * u2;
+    return u - 2.5 * u4 + 3.0 * u4 * u - u4 * u2;
+}
+
+// u in [0, 1] with brakeWarp(u) = g, for g in [0, 1/2] (brakeWarp is monotone).
+double brakeWarpInverse(double g)
+{
+    double lo = 0.0;
+    double hi = 1.0;
+    for (int i = 0; i < 60; ++i)
+    {
+        const double mid = 0.5 * (lo + hi);
+        (brakeWarp(mid) < g ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+}  // namespace
+
+bool TrajOptimizer::makeBrakingHead(const ::Trajectory<5> &traj,
+                                    const std::vector<Eigen::MatrixX4d> &polytopes,
+                                    const std::vector<int> &piece_poly,
+                                    const std::vector<int> &cell_types,
+                                    double t0_in,
+                                    InheritedCorridor &out,
+                                    std::string &reason) const
+{
+    out = InheritedCorridor{};
+    reason.clear();
+    const Eigen::VectorXd durs = traj.getDurations();
+    if (durs.size() == 0 || piece_poly.size() != static_cast<size_t>(durs.size()))
+    {
+        reason = "corrupt piece-to-polytope map";
+        return false;
+    }
+    for (const int p : piece_poly)
+    {
+        if (p < 0 || p >= static_cast<int>(polytopes.size()))
+        {
+            reason = "corrupt piece-to-polytope map";
+            return false;
+        }
+    }
+    const double total = traj.getTotalDuration();
+    const double t0 = std::clamp(t0_in, 0.0, total);
+
+    // Braking time for speed v: the warp's peak deceleration is 1.875 v / T
+    // and its peak jerk about 5.77 v / T^2 (along the curve; the plan's own
+    // acceleration adds on top, hence the margin). v is the fastest the plan
+    // goes over the stretch the warp uses.
+    const double acc = std::max(brake_acc_, 1.0e-3);
+    const double jerk = gravity_ * max_body_rate_;
+    const auto brake_time = [&](double v)
+    {
+        double T = 1.875 * v / acc;
+        if (jerk > 0.0)
+        {
+            T = std::max(T, std::sqrt(5.77 * v / jerk));
+        }
+        return T * std::max(brake_time_margin_, 1.0);
+    };
+    double v_ref = traj.getVel(t0).norm();
+    double T = brake_time(v_ref);
+    for (int it = 0; it < 5; ++it)
+    {
+        double v_max = v_ref;
+        const double t1 = std::min(total, t0 + 0.5 * T);
+        for (double ts = t0; ts < t1 + 0.005; ts += 0.01)
+        {
+            v_max = std::max(v_max, traj.getVel(std::min(ts, t1)).norm());
+        }
+        if (v_max <= v_ref + 1.0e-6)
+        {
+            break;
+        }
+        v_ref = v_max;
+        T = brake_time(v_ref);
+    }
+    if (v_ref < brake_min_speed_)
+    {
+        return false;  // at rest: nothing to inherit
+    }
+    // The plan stops on its own before the warp would: keep its remainder.
+    const bool remainder = t0 + 0.5 * T >= total;
+    const double tau_stop = remainder ? total : t0 + 0.5 * T;
+    const auto new_time = [&](double tau)
+    {
+        return remainder ? tau - t0 : T * brakeWarpInverse((tau - t0) / T);
+    };
+    // Whether [ta, tb] of the plan lies in polytope poly (sampled).
+    const auto holds = [&](int poly, double ta, double tb)
+    {
+        const std::vector<Eigen::MatrixX4d> one{polytopes[poly]};
+        for (double ts = ta;; ts += 0.01)
+        {
+            const double tt = std::min(ts, tb);
+            if (scope_diag::corridorExcess(one, traj.getPos(tt)) > kContainmentTol)
+            {
+                return false;
+            }
+            if (tt >= tb)
+            {
+                return true;
+            }
+        }
+    };
+
+    // Polytopes along [t0, tau_stop] as the plan assigns them: each piece
+    // lies in its own polytope, and consecutive polytopes meet at the plan's
+    // knot, which lies in both. No membership is guessed.
+    int k = 0;
+    double piece_end = durs(0);
+    while (k + 1 < durs.size() && piece_end <= t0)
+    {
+        ++k;
+        piece_end += durs(k);
+    }
+    std::vector<int> seq{piece_poly[k]};
+    std::vector<double> switches;
+    double boundary = piece_end;
+    for (int i = k + 1; i < durs.size() && boundary < tau_stop; ++i)
+    {
+        if (piece_poly[i] != seq.back())
+        {
+            seq.push_back(piece_poly[i]);
+            switches.push_back(boundary);
+        }
+        boundary += durs(i);
+    }
+    // MINCO is ill-conditioned for very short pieces: drop a first polytope
+    // the plan leaves almost at once when the next one holds that bit too.
+    constexpr double kMinFirstPiece = 0.1;
+    if (seq.size() >= 2 && new_time(switches[0]) < kMinFirstPiece && holds(seq[1], t0, switches[0]))
+    {
+        seq.erase(seq.begin());
+        switches.erase(switches.begin());
+    }
+
+    const int n = static_cast<int>(seq.size());
+    out.pieces = Eigen::VectorXi::Ones(n);
+    out.knots.resize(3, n);
+    out.times.resize(n);
+    double t_prev = 0.0;
+    out.witness_excess = 0.0;
+    double tau_prev = t0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double tau = (i + 1 < n) ? switches[i] : tau_stop;
+        const double t = new_time(tau);
+        out.polytopes.push_back(polytopes[seq[i]]);
+        out.types.push_back(seq[i] < static_cast<int>(cell_types.size()) ? cell_types[seq[i]] : -1);
+        out.knots.col(i) = traj.getPos(tau);
+        // Initial guess only; GCOPTER needs positive durations.
+        out.times(i) = std::max(t - t_prev, 0.02);
+        const std::vector<Eigen::MatrixX4d> one{polytopes[seq[i]]};
+        for (double ts = tau_prev;; ts += 0.01)
+        {
+            const double tt = std::min(ts, tau);
+            out.witness_excess = std::max(out.witness_excess, scope_diag::corridorExcess(one, traj.getPos(tt)));
+            if (tt >= tau)
+            {
+                break;
+            }
+        }
+        t_prev = t;
+        tau_prev = tau;
+    }
+    out.start.pos = traj.getPos(t0);
+    out.start.vel = traj.getVel(t0);
+    out.start.acc = traj.getAcc(t0);
+    out.end = traj.getPos(tau_stop);
+    out.tau_end = tau_stop;
+
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(2);
+    if (remainder)
+    {
+        o << "remainder (the plan stops in " << (total - t0) << " s)";
+    }
+    else
+    {
+        o << "brake v=" << v_ref << " T=" << T << " s over " << (tau_stop - t0) << " s of the plan";
+    }
+    o << ", stop [" << out.end.x() << ", " << out.end.y() << ", " << out.end.z() << "] "
+      << (out.end - out.start.pos).norm() << " m ahead, " << n << " polytope(s)";
+    out.note = o.str();
+    return true;
+}
+
+bool TrajOptimizer::checkCommittedJunction(const InheritedCorridor &inherited,
+                                           const Eigen::Vector3d &path_front,
+                                           const Eigen::MatrixX4d &fresh_first,
+                                           std::string &reason) const
+{
+    if (!checkInheritedCorridor(inherited, reason))
+    {
+        return false;
+    }
+    // The path starts exactly at E (it is prepended), and E seeds the first
+    // fresh polytope; checkInheritedCorridor put E in the last committed one.
+    std::ostringstream o;
+    o << std::setprecision(4);
+    if ((path_front - inherited.end).norm() > kContainmentTol)
+    {
+        o << "the path starts " << (path_front - inherited.end).norm() << " m from the committed end";
+        reason = o.str();
+        return false;
+    }
+    const double out_fresh = scope_diag::corridorExcess({fresh_first}, inherited.end);
+    if (out_fresh > kContainmentTol)
+    {
+        o << "the committed end lies " << out_fresh << " m outside the first fresh polytope";
+        reason = o.str();
+        return false;
+    }
+    // The junction overlap must have some interior for the knot's V-rep.
+    constexpr double kMinOverlap = 1.0e-3;
+    double r = -1.0;
+    if (!checkAdjacentOverlapThickness(inherited.polytopes.back(), fresh_first, r, kMinOverlap))
+    {
+        o << "the committed and fresh polytopes overlap only r=" << r << " m at the committed end";
+        reason = o.str();
+        return false;
+    }
+    return true;
+}
+
+bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, std::string &reason) const
+{
+    if (inherited.polytopes.empty())
+    {
+        reason = "no polytopes";
+        return false;
+    }
+    // Both are points of the executing plan, which lies in its polytopes.
+    const PolyhedraH head{inherited.polytopes.front()};
+    const PolyhedraH tail{inherited.polytopes.back()};
+    const double start_excess = scope_diag::corridorExcess(head, inherited.start.pos);
+    const double end_excess = scope_diag::corridorExcess(tail, inherited.end);
+    if (start_excess > kContainmentTol || end_excess > kContainmentTol)
+    {
+        std::ostringstream o;
+        o << std::setprecision(3) << "start " << start_excess << " m / end " << end_excess
+          << " m outside the first / last polytope";
+        reason = o.str();
+        return false;
+    }
+
+    // A cube that reaches into a polytope by more than the box tolerance is
+    // an uncertified voxel the polytope was not built against.
+    const auto tf = map_manager_->get_grid_transform();
+    const double vs = tf->voxelSize()[0];
+    const double half = 0.5 * vs - box_obstacle_tolerance_;
+    std::shared_lock<std::shared_mutex> lk(map_manager_->get_map_mutex());
+    const openvdb::Int32Grid::ConstAccessor acc = map_manager_->get_inflated_accessor();
+    for (size_t i = 0; i < inherited.polytopes.size(); ++i)
+    {
+        Eigen::MatrixX4d h = inherited.polytopes[i];
+        h.array().colwise() /= h.leftCols<3>().rowwise().norm().array();
+        Eigen::Matrix3Xd verts;
+        if (!geo_utils::enumerateVs(h, verts))
+        {
+            reason = "polytope " + std::to_string(i) + " is degenerate";
+            return false;
+        }
+        const Eigen::Vector3d lo = verts.rowwise().minCoeff();
+        const Eigen::Vector3d hi = verts.rowwise().maxCoeff();
+        const openvdb::Coord c0 = openvdb::Coord::round(tf->worldToIndex(openvdb::Vec3d(lo.x(), lo.y(), lo.z())));
+        const openvdb::Coord c1 = openvdb::Coord::round(tf->worldToIndex(openvdb::Vec3d(hi.x(), hi.y(), hi.z())));
+        for (int x = c0.x(); x <= c1.x(); ++x)
+            for (int y = c0.y(); y <= c1.y(); ++y)
+                for (int z = c0.z(); z <= c1.z(); ++z)
+                {
+                    const openvdb::Coord c(x, y, z);
+                    if (acc.getValue(c) <= 0)
+                    {
+                        continue;
+                    }
+                    const openvdb::Vec3d w = tf->indexToWorld(c);
+                    const Eigen::Vector3d center(w.x(), w.y(), w.z());
+                    // Fast reject: one face of the polytope clears the cube.
+                    const Eigen::VectorXd face = h.leftCols<3>() * center + h.col(3) -
+                                                 half * h.leftCols<3>().cwiseAbs().rowwise().sum();
+                    if (face.maxCoeff() >= 0.0)
+                    {
+                        continue;
+                    }
+                    Eigen::MatrixX4d cube(6, 4);
+                    cube << 1, 0, 0, -(center.x() + half), -1, 0, 0, center.x() - half, 0, 1, 0,
+                        -(center.y() + half), 0, -1, 0, center.y() - half, 0, 0, 1, -(center.z() + half), 0, 0, -1,
+                        center.z() - half;
+                    if (geo_utils::overlap(h, cube, 1.0e-6))
+                    {
+                        // Diagnostic: was it already uncertified when the
+                        // polytope was built (a corridor bug), or did it flip?
+                        std::string when = "no build snapshot";
+                        if (inherited.built && inherited.built->bbox.isInside(c))
+                        {
+                            when = inherited.built->inflated->getConstAccessor().getValue(c) > 0
+                                       ? "already uncertified when the polytope was built"
+                                       : "certified when the polytope was built (flip)";
+                        }
+                        else if (inherited.built)
+                        {
+                            const openvdb::CoordBBox &bb = inherited.built->bbox;
+                            const openvdb::Coord out(std::max({bb.min().x() - x, x - bb.max().x(), 0}),
+                                                     std::max({bb.min().y() - y, y - bb.max().y(), 0}),
+                                                     std::max({bb.min().z() - z, z - bb.max().z(), 0}));
+                            std::ostringstream w;
+                            w << "not in the build snapshot (" << out.x() << "," << out.y() << "," << out.z()
+                              << " vox outside bbox [" << bb.min().x() << "," << bb.min().y() << "," << bb.min().z()
+                              << "]..[" << bb.max().x() << "," << bb.max().y() << "," << bb.max().z() << "], src "
+                              << inherited.built->source << ")";
+                            when = w.str();
+                        }
+                        // Penetration: the largest t with the cube shrunk by t
+                        // still meeting the polytope.
+                        double lo_t = 0.0, hi_t = half;
+                        for (int it = 0; it < 30; ++it)
+                        {
+                            const double t = 0.5 * (lo_t + hi_t);
+                            const double hs = half - t;
+                            Eigen::MatrixX4d sc(6, 4);
+                            sc << 1, 0, 0, -(center.x() + hs), -1, 0, 0, center.x() - hs, 0, 1, 0,
+                                -(center.y() + hs), 0, -1, 0, center.y() - hs, 0, 0, 1, -(center.z() + hs), 0, 0,
+                                -1, center.z() - hs;
+                            (geo_utils::overlap(h, sc, 1.0e-9) ? lo_t : hi_t) = t;
+                        }
+                        std::ostringstream o;
+                        o << std::setprecision(3) << "uncertified voxel [" << x << "," << y << "," << z << "] (value "
+                          << acc.getValue(c) << ") inside polytope " << i << " (type "
+                          << (i < inherited.types.size() ? inherited.types[i] : -1) << ") by " << lo_t << " m, "
+                          << when;
+                        reason = o.str();
+                        return false;
+                    }
+                }
+    }
+    return true;
+}
+
+void TrajOptimizer::initJoinDiag(JoinDiag &jd, const char *route, const InheritedCorridor &inherited,
+                                 const std::vector<Eigen::Vector3d> &path) const
+{
+    jd = JoinDiag{};
+    jd.route = route;
+    jd.head_note = inherited.note;
+    jd.head_polys = static_cast<int>(inherited.polytopes.size());
+    jd.start = inherited.start.pos;
+    jd.head_knot = inherited.knots.cols() > 0 ? Eigen::Vector3d(inherited.knots.rightCols<1>()) : inherited.end;
+    if (!inherited.polytopes.empty())
+    {
+        jd.head_last = inherited.polytopes.back();
+    }
+    jd.path = path;
+}
+
+void TrajOptimizer::setJoinFresh(JoinDiag &jd, const std::vector<Eigen::MatrixX4d> &fresh,
+                                 size_t before_shortcut) const
+{
+    jd.fresh = fresh;
+    jd.fresh_before_shortcut = before_shortcut;
+    jd.per_fresh.assign(fresh.size(), JoinDiag::Fresh{});
+    for (size_t j = 0; j < fresh.size(); ++j)
+    {
+        JoinDiag::Fresh &f = jd.per_fresh[j];
+        f.start_excess = scope_diag::corridorExcess({fresh[j]}, jd.start);
+        f.knot_excess = scope_diag::corridorExcess({fresh[j]}, jd.head_knot);
+        if (jd.head_last.rows() > 0)
+        {
+            Eigen::MatrixX4d both(jd.head_last.rows() + fresh[j].rows(), 4);
+            both << jd.head_last, fresh[j];
+            if (!computeChebyshevBall(both, f.overlap_c, f.overlap_r))
+            {
+                f.overlap_r = -1.0;
+            }
+        }
+    }
+}
+
+void TrajOptimizer::setJoinNext(JoinDiag &jd, const std::string &joined_to, const Eigen::MatrixX4d *next) const
+{
+    jd.joined_to = joined_to;
+    jd.has_next = next != nullptr;
+    jd.knot_out_of_joint = std::numeric_limits<double>::quiet_NaN();
+    if (next != nullptr)
+    {
+        jd.next = *next;
+        jd.knot_out_of_joint = jd.head_last.rows() > 0
+                                   ? std::max(scope_diag::corridorExcess({jd.head_last}, jd.head_knot),
+                                              scope_diag::corridorExcess({*next}, jd.head_knot))
+                                   : scope_diag::corridorExcess({*next}, jd.head_knot);
+    }
+}
+
+void TrajOptimizer::logJoinDiag(const JoinDiag &jd) const
+{
+    double path_len = 0.0;
+    for (size_t k = 1; k < jd.path.size(); ++k) path_len += (jd.path[k] - jd.path[k - 1]).norm();
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(3) << jd.route << " | head " << jd.head_polys << " poly, knot ["
+      << jd.head_knot.x() << ", " << jd.head_knot.y() << ", " << jd.head_knot.z() << "] "
+      << (jd.head_knot - jd.start).norm() << " m from start | new path " << jd.path.size() << " pts "
+      << path_len << " m";
+    if (!jd.fresh.empty())
+    {
+        o << " -> fresh " << jd.fresh_before_shortcut << " polys, " << jd.fresh.size() << " after shortcut |";
+        for (size_t j = 0; j < jd.per_fresh.size(); ++j)
+        {
+            const JoinDiag::Fresh &f = jd.per_fresh[j];
+            o << " f" << j << ":r=" << f.overlap_r;
+            if (f.overlap_r >= 0.0) o << ",|knot-c|=" << (jd.head_knot - f.overlap_c).norm();
+            o << ",start" << (f.start_excess <= 1.0e-3 ? "in" : "OUT") << ",knot"
+              << (f.knot_excess <= 1.0e-3 ? "in" : "OUT");
+        }
+    }
+    o << " | joined to " << jd.joined_to;
+    if (std::isfinite(jd.knot_out_of_joint))
+    {
+        o << " | head knot " << (jd.knot_out_of_joint <= 1.0e-3 ? "in joint" : "OUTSIDE joint by ")
+          << (jd.knot_out_of_joint <= 1.0e-3 ? std::string() : std::to_string(jd.knot_out_of_joint) + " m");
+    }
+    RCLCPP_INFO(node_handle_->get_logger(), "[TrajOpt][Join] %s", o.str().c_str());
+}
+
+void TrajOptimizer::reportBadOptimization(const char *name,
+                                          const Eigen::Matrix3d &initial_pva,
+                                          const Eigen::Matrix3d &terminal_pva,
+                                          const PolyhedraH &corridor,
+                                          double length_per_piece,
+                                          double start_yaw,
+                                          double goal_yaw,
+                                          const gcopter::SetupOptions &setup_options,
+                                          const Trajectory<5> &traj,
+                                          const Eigen::VectorXd &yaw_knots,
+                                          const gcopter::DebugSnapshot &snapshot,
+                                          double opt_cost,
+                                          double optimize_ms,
+                                          const BoundaryState *start_state,
+                                          const JoinDiag *join) const
+{
+    const Eigen::VectorXd mag = makeMagnitudeBounds();
+    std::ostringstream reasons;
+    TrajectoryDiag diag;
+    const bool failed = !std::isfinite(opt_cost) || traj.getPieceNum() <= 0;
+    if (failed)
+    {
+        reasons << "optimizer failed;";
+    }
+    else
+    {
+        OptimizerLogConfig cfg;
+        cfg.time_weight = time_weight_;
+        cfg.jerk_weight = jerk_weight_;
+        cfg.length_per_piece = length_per_piece_;
+        cfg.init_alloc_speed_ratio = init_alloc_speed_ratio_;
+        cfg.init_max_acc = init_max_acc_;
+        cfg.init_time_margin = init_time_margin_;
+        cfg.max_yaw_rate = max_yaw_rate_;
+        cfg.magnitude_bounds = mag;
+        cfg.physical_params = makePhysicalParams();
+        diag = evaluateTrajectory(traj, yaw_knots, snapshot, corridor, cfg);
+        const double r = bad_limit_ratio_;
+        if (diag.max_corridor_violation > bad_corridor_tol_)
+            reasons << " corr=" << diag.max_corridor_violation;
+        if (diag.max_vel > r * mag(0))
+            reasons << " v=" << diag.max_vel;
+        if (diag.max_omg > r * mag(1))
+            reasons << " omg=" << diag.max_omg;
+        if (diag.max_tilt > r * mag(2))
+            reasons << " tilt=" << diag.max_tilt;
+        if (diag.min_thrust < mag(3) / r || diag.max_thrust > r * mag(4))
+            reasons << " thrust=" << diag.min_thrust << ".." << diag.max_thrust;
+    }
+    const bool ok_result = reasons.str().empty();
+    if (ok_result)
+    {
+        if (!dump_all_)
+        {
+            return;
+        }
+        reasons << " ok";  // traj_opt.dump_all: every result, for offline statistics
+    }
+    // Continuation diagnostic: the start, then the executing trajectory at
+    // the node's continuation_dt spacing. Per point: certified now; clearance
+    // to the nearest uncertified cube (negative inside one); signed distance
+    // outside polytope 0 and outside the whole corridor; and whether the
+    // segment from the previous point stays certified.
+    struct ContPoint
+    {
+        Eigen::Vector3d p;
+        bool certified = false, seg_certified = false;
+        double clearance = 0.0, excess0 = 0.0, excess = 0.0;
+        int nearest = -1;
+    };
+    std::vector<ContPoint> cont;
+    if (start_state != nullptr && map_manager_ && !corridor.empty())
+    {
+        const auto tf = map_manager_->get_grid_transform();
+        const double vs = tf->voxelSize()[0];
+        std::vector<Eigen::Vector3d> pts{start_state->pos};
+        pts.insert(pts.end(), start_state->continuation.begin(), start_state->continuation.end());
+        const PolyhedraH head{corridor.front()};
+        std::shared_lock<std::shared_mutex> lk(map_manager_->get_map_mutex());
+        const openvdb::Int32Grid::ConstAccessor acc = map_manager_->get_inflated_accessor();
+        auto to_index = [&](const Eigen::Vector3d &p) { return tf->worldToIndex(openvdb::Vec3d(p.x(), p.y(), p.z())); };
+        for (size_t k = 0; k < pts.size(); ++k)
+        {
+            ContPoint c;
+            c.p = pts[k];
+            const openvdb::Vec3d q = to_index(c.p);
+            const openvdb::Coord own = openvdb::Coord::round(q);
+            c.certified = acc.getValue(own) <= 0;
+            // Clearance: distance to the nearest uncertified cube within 3
+            // voxels (capped there); inside one, minus the depth.
+            double clear = 3.0;
+            for (int dx = -3; dx <= 3; ++dx)
+                for (int dy = -3; dy <= 3; ++dy)
+                    for (int dz = -3; dz <= 3; ++dz)
+                    {
+                        const openvdb::Coord v = own.offsetBy(dx, dy, dz);
+                        if (acc.getValue(v) <= 0) continue;
+                        const Eigen::Vector3d d(std::max(0.0, std::abs(q.x() - v.x()) - 0.5),
+                                                std::max(0.0, std::abs(q.y() - v.y()) - 0.5),
+                                                std::max(0.0, std::abs(q.z() - v.z()) - 0.5));
+                        clear = std::min(clear, d.norm());
+                    }
+            if (!c.certified)
+            {
+                clear = -std::min({0.5 - std::abs(q.x() - own.x()), 0.5 - std::abs(q.y() - own.y()),
+                                   0.5 - std::abs(q.z() - own.z())});
+            }
+            c.clearance = clear * vs;
+            c.excess0 = scope_diag::corridorExcess(head, c.p);
+            c.excess = scope_diag::corridorExcess(corridor, c.p);
+            c.nearest = scope_diag::nearestPolytope(corridor, c.p);
+            c.seg_certified = c.certified;
+            if (k > 0 && c.certified)
+            {
+                ffa::traverseSegment(to_index(pts[k - 1]), q,
+                                     [&](const openvdb::Coord &v, double, bool)
+                                     {
+                                         if (acc.getValue(v) > 0)
+                                         {
+                                             c.seg_certified = false;
+                                             return false;
+                                         }
+                                         return true;
+                                     });
+            }
+            cont.push_back(c);
+        }
+    }
+
+    std::string file;
+    if (!bad_dump_dir_.empty())
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(bad_dump_dir_, ec);
+        const int idx = bad_dump_count_.fetch_add(1);
+        file = bad_dump_dir_ + "/" + name + "_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+               std::to_string(idx) + ".json";
+        std::ofstream out(file);
+        out << std::setprecision(17) << "{\n";
+        auto vec = [&](const Eigen::VectorXd &v)
+        {
+            std::ostringstream o;
+            o << std::setprecision(17) << "[";
+            for (int i = 0; i < v.size(); ++i) o << (i ? ", " : "") << v(i);
+            o << "]";
+            return o.str();
+        };
+        auto mat3 = [&](const Eigen::Matrix3d &m)
+        {
+            std::ostringstream o;
+            o << std::setprecision(17) << "[";
+            for (int c = 0; c < 3; ++c)
+                o << (c ? ", " : "") << "[" << m(0, c) << ", " << m(1, c) << ", " << m(2, c) << "]";
+            o << "]";
+            return o.str();
+        };
+        out << "  \"name\": \"" << name << "\",\n";
+        out << "  \"reasons\": \"" << (failed ? "optimizer failed" : reasons.str()) << "\",\n";
+        out << "  \"params\": {\"time_weight\": " << time_weight_ << ", \"jerk_weight\": " << jerk_weight_
+            << ", \"length_per_piece\": " << length_per_piece << ", \"smoothing_eps\": " << smoothing_eps_
+            << ", \"position_margin\": " << position_margin_
+            << ", \"integral_resolution\": " << integral_resolution_ << ", \"rel_cost_tol\": " << rel_cost_tol_
+            << ", \"magnitude_bounds\": " << vec(mag) << ", \"penalty_weights\": " << vec(makePenaltyWeights())
+            << ", \"physical_params\": " << vec(makePhysicalParams())
+            << ", \"init_alloc_speed_ratio\": " << init_alloc_speed_ratio_ << ", \"init_max_acc\": " << init_max_acc_
+            << ", \"init_time_margin\": " << init_time_margin_ << ", \"yaw_smooth_weight\": " << yaw_smooth_weight_
+            << ", \"max_yaw_rate\": " << max_yaw_rate_ << ", \"penalty_yaw_rate\": " << penalty_yaw_rate_ << "},\n";
+        out << "  \"initial_pva\": " << mat3(initial_pva) << ",\n";
+        out << "  \"terminal_pva\": " << mat3(terminal_pva) << ",\n";
+        out << "  \"start_yaw\": " << start_yaw << ",\n  \"goal_yaw\": " << goal_yaw << ",\n";
+        out << "  \"corridor\": [";
+        for (size_t i = 0; i < corridor.size(); ++i)
+        {
+            out << (i ? ",\n    " : "\n    ") << "[";
+            for (int r2 = 0; r2 < corridor[i].rows(); ++r2)
+                out << (r2 ? ", " : "") << "[" << corridor[i](r2, 0) << ", " << corridor[i](r2, 1) << ", "
+                    << corridor[i](r2, 2) << ", " << corridor[i](r2, 3) << "]";
+            out << "]";
+        }
+        out << "],\n  \"cell_meta\": [";
+        for (size_t i = 0; i < setup_options.cellMeta.size(); ++i)
+        {
+            const auto &m = setup_options.cellMeta[i];
+            out << (i ? ", " : "") << "{\"type\": " << static_cast<int>(m.type) << ", \"locked\": " << (m.locked ? 1 : 0)
+                << ", \"min_pieces\": " << m.minPieces << "}";
+        }
+        const auto &sa = setup_options.seamAnchor;
+        out << "],\n  \"observation\": {\"cell_index\": " << setup_options.observationCellIndex
+            << ", \"yaw\": " << setup_options.observationYaw << ", \"weight\": " << setup_options.observationYawWeight
+            << "},\n";
+        out << "  \"seam\": {\"enabled\": " << (sa.enabled ? 1 : 0) << ", \"split_poly_index\": " << sa.splitPolyIndex
+            << ", \"position\": [" << sa.position.x() << ", " << sa.position.y() << ", " << sa.position.z()
+            << "], \"yaw\": " << sa.yaw << ", \"position_weight\": " << sa.positionWeight
+            << ", \"yaw_weight\": " << sa.yawWeight << "},\n";
+        out << "  \"result\": {\"cost\": " << (std::isfinite(opt_cost) ? opt_cost : -1.0)
+            << ", \"optimize_ms\": " << optimize_ms << ", \"max_vel\": " << diag.max_vel
+            << ", \"max_omg\": " << diag.max_omg << ", \"max_tilt\": " << diag.max_tilt
+            << ", \"min_thrust\": " << (std::isfinite(diag.min_thrust) ? diag.min_thrust : -1.0)
+            << ", \"max_thrust\": " << diag.max_thrust << ", \"corridor_violation\": " << diag.max_corridor_violation
+            << ", \"pieces\": " << traj.getPieceNum() << "},\n";
+        // The initial guess: the head handed to setup (an inherited plan's
+        // knots and times; empty if none), and what setup ended up with.
+        auto pts3 = [&](const Eigen::Matrix3Xd &m)
+        {
+            std::ostringstream o;
+            o << std::setprecision(17) << "[";
+            for (int c = 0; c < m.cols(); ++c)
+                o << (c ? ", " : "") << "[" << m(0, c) << ", " << m(1, c) << ", " << m(2, c) << "]";
+            o << "]";
+            return o.str();
+        };
+        const gcopter::InitialHead &ih = setup_options.initialHead;
+        out << "  \"initial_head\": {\"pieces\": " << vec(ih.pieces.cast<double>()) << ", \"points\": " << pts3(ih.points)
+            << ", \"times\": " << vec(ih.times) << "},\n";
+        out << "  \"initial_guess\": {\"used_head\": " << (snapshot.hasInitialHead ? 1 : 0)
+            << ", \"piece_idx\": " << vec(snapshot.pieceIdx.cast<double>())
+            << ", \"points\": " << pts3(snapshot.initialPoints) << ", \"times\": " << vec(snapshot.initialTimes)
+            << "},\n";
+        if (join != nullptr)
+        {
+            auto v3 = [&](const Eigen::Vector3d &x)
+            {
+                std::ostringstream o;
+                o << std::setprecision(17) << "[" << x.x() << ", " << x.y() << ", " << x.z() << "]";
+                return o.str();
+            };
+            auto hpoly = [&](const Eigen::MatrixX4d &h)
+            {
+                std::ostringstream o;
+                o << std::setprecision(17) << "[";
+                for (int r2 = 0; r2 < h.rows(); ++r2)
+                    o << (r2 ? ", " : "") << "[" << h(r2, 0) << ", " << h(r2, 1) << ", " << h(r2, 2) << ", "
+                      << h(r2, 3) << "]";
+                o << "]";
+                return o.str();
+            };
+            const double kj = std::isfinite(join->knot_out_of_joint) ? join->knot_out_of_joint : -1e9;
+            out << "  \"join\": {\"route\": \"" << join->route << "\", \"head_note\": \"" << join->head_note
+                << "\", \"head_polys\": " << join->head_polys << ", \"start\": " << v3(join->start)
+                << ", \"head_knot\": " << v3(join->head_knot) << ", \"head_last\": " << hpoly(join->head_last)
+                << ",\n    \"path\": [";
+            for (size_t k = 0; k < join->path.size(); ++k) out << (k ? ", " : "") << v3(join->path[k]);
+            out << "],\n    \"fresh_before_shortcut\": " << join->fresh_before_shortcut << ", \"fresh\": [";
+            for (size_t k = 0; k < join->fresh.size(); ++k)
+            {
+                const JoinDiag::Fresh &f = join->per_fresh[k];
+                out << (k ? ",\n      " : "\n      ") << "{\"overlap_r\": " << f.overlap_r
+                    << ", \"overlap_c\": " << v3(f.overlap_c) << ", \"start_excess\": " << f.start_excess
+                    << ", \"knot_excess\": " << f.knot_excess << ", \"hpoly\": " << hpoly(join->fresh[k]) << "}";
+            }
+            out << "],\n    \"joined_to\": \"" << join->joined_to << "\", \"knot_out_of_joint\": " << kj;
+            if (join->has_next) out << ", \"next\": " << hpoly(join->next);
+            out << "},\n";
+        }
+        out << "  \"continuation\": [";
+        for (size_t k = 0; k < cont.size(); ++k)
+        {
+            const ContPoint &c = cont[k];
+            out << (k ? ",\n    " : "\n    ") << "{\"p\": [" << c.p.x() << ", " << c.p.y() << ", " << c.p.z()
+                << "], \"certified\": " << (c.certified ? 1 : 0) << ", \"seg_certified\": " << (c.seg_certified ? 1 : 0)
+                << ", \"clearance\": " << c.clearance << ", \"excess_poly0\": " << c.excess0
+                << ", \"excess_corridor\": " << c.excess << ", \"nearest_poly\": " << c.nearest << "}";
+        }
+        out << "]\n}\n";
+    }
+    if (ok_result)
+    {
+        return;  // dump_all: not bad, so no [TrajOpt][Bad] log
+    }
+    RCLCPP_WARN(node_handle_->get_logger(), "[TrajOpt][Bad] %s:%s | optimize=%.1fms cost=%.3g | %s", name,
+                failed ? " optimizer failed" : reasons.str().c_str(), optimize_ms, opt_cost,
+                file.empty() ? "(dump disabled)" : file.c_str());
+    if (!cont.empty())
+    {
+        // Points are continuation_dt apart (0.1 s by default); k is the index.
+        std::ostringstream line;
+        line << std::fixed << std::setprecision(3);
+        size_t cert_run = 0, poly0_run = 0, corr_run = 0;
+        while (cert_run < cont.size() && cont[cert_run].seg_certified) ++cert_run;
+        while (poly0_run < cont.size() && cont[poly0_run].excess0 <= 1.0e-3) ++poly0_run;
+        while (corr_run < cont.size() && cont[corr_run].excess <= 1.0e-3) ++corr_run;
+        double min_clear = std::numeric_limits<double>::infinity();
+        for (size_t k = 0; k < cert_run; ++k) min_clear = std::min(min_clear, cont[k].clearance);
+        line << "pts=" << cont.size() << " certified_prefix=" << cert_run << " in_poly0_prefix=" << poly0_run
+             << " in_corridor_prefix=" << corr_run << " min_clearance=" << min_clear << " | excess0:";
+        for (const ContPoint &c : cont) line << " " << c.excess0;
+        line << " | clear:";
+        for (const ContPoint &c : cont) line << " " << c.clearance;
+        RCLCPP_WARN(node_handle_->get_logger(), "[TrajOpt][Bad][Cont] %s %s", name, line.str().c_str());
+    }
+}
+
+namespace
+{
+// Exact distance from the segment [a, b] to the axis-aligned cube of
+// half-extent half centred at c (0 when they meet). The squared distance is
+// convex in the segment parameter, so a golden-section search is exact.
+double segmentCubeDistance(const Eigen::Vector3d &a, const Eigen::Vector3d &b, const Eigen::Vector3d &c,
+                           double half)
+{
+    const auto dist = [&](double t)
+    {
+        const Eigen::Vector3d d = ((a + t * (b - a)) - c).cwiseAbs() - Eigen::Vector3d::Constant(half);
+        return d.cwiseMax(0.0).norm();
+    };
+    double lo = 0.0, hi = 1.0;
+    const double g = 0.5 * (std::sqrt(5.0) - 1.0);
+    double x1 = hi - g * (hi - lo), x2 = lo + g * (hi - lo);
+    double f1 = dist(x1), f2 = dist(x2);
+    for (int it = 0; it < 80; ++it)
+    {
+        if (f1 < f2)
+        {
+            hi = x2; x2 = x1; f2 = f1; x1 = hi - g * (hi - lo); f1 = dist(x1);
+        }
+        else
+        {
+            lo = x1; x1 = x2; f1 = f2; x2 = lo + g * (hi - lo); f2 = dist(x2);
+        }
+    }
+    return std::min({dist(0.0), dist(1.0), dist(0.5 * (lo + hi))});
+}
+}  // namespace
+
+// Why FIRI could not separate a seed: the cubes nearest to it, their exact
+// distance to the seed at grown and unit size, and occ/frontier, plus where
+// the seed sits on the path (a shortcut jump or a grid step).
+void TrajOptimizer::reportCoverFailure(const std::vector<Eigen::Vector3d> &path_world,
+                                       const std::vector<Eigen::Vector3d> &inflated_points,
+                                       const sfc_gen::CoverFailure &f) const
+{
+    const auto tf = map_manager_->get_grid_transform();
+    const double vs = tf->voxelSize()[0];
+    const double half_grown = 0.5 * vs - box_obstacle_tolerance_;
+    const double half_unit = 0.5 * vs;
+
+    // The path segment that carries the seed.
+    int seg = -1;
+    for (size_t i = 0; i + 1 < path_world.size(); ++i)
+    {
+        const Eigen::Vector3d p = path_world[i], q = path_world[i + 1];
+        const double len = (q - p).norm();
+        if (len < 1.0e-12) continue;
+        const Eigen::Vector3d u = (q - p) / len;
+        const auto on = [&](const Eigen::Vector3d &x)
+        {
+            const double t = (x - p).dot(u);
+            return t > -1.0e-9 && t < len + 1.0e-9 && ((x - p) - t * u).norm() < 1.0e-9;
+        };
+        if (on(f.a) && on(f.b))
+        {
+            seg = static_cast<int>(i);
+            break;
+        }
+    }
+    const auto off_grid = [&](const Eigen::Vector3d &x)
+    {
+        const openvdb::Vec3d ijk = tf->worldToIndex(openvdb::Vec3d(x.x(), x.y(), x.z()));
+        const openvdb::Vec3d r(ijk.x() - std::round(ijk.x()), ijk.y() - std::round(ijk.y()), ijk.z() - std::round(ijk.z()));
+        return vs * std::sqrt(r.lengthSqr());
+    };
+    double seg_len = -1.0;
+    std::string seg_kind = "unknown";
+    if (seg >= 0)
+    {
+        const Eigen::Vector3d d = (path_world[seg + 1] - path_world[seg]) / vs;
+        seg_len = d.norm();
+        const bool grid_step = (d.cwiseAbs().array() < 1.0 + 1.0e-6).all();
+        seg_kind = grid_step ? "grid_step" : "shortcut";
+        if (seg == 0 && off_grid(path_world[0]) > 1.0e-6) seg_kind += "_from_offgrid_start";
+    }
+
+    struct Near
+    {
+        double grown;
+        double unit;
+        Eigen::Vector3d c;
+    };
+    std::vector<Near> near;
+    near.reserve(inflated_points.size());
+    for (const Eigen::Vector3d &c : inflated_points)
+    {
+        const bool in_region = (f.bd.leftCols<3>() * c + f.bd.rightCols<1>()).maxCoeff() < half_grown;
+        if (!in_region) continue;
+        const double dg = segmentCubeDistance(f.a, f.b, c, half_grown);
+        if (dg > vs) continue;
+        near.push_back({dg, segmentCubeDistance(f.a, f.b, c, half_unit), c});
+    }
+    std::sort(near.begin(), near.end(), [](const Near &x, const Near &y) { return x.grown < y.grown; });
+
+    std::ostringstream o;
+    o << std::setprecision(4) << (f.gapCell ? "gap seed " : "seed ") << "a=(" << f.a.transpose() << ") b=("
+      << f.b.transpose() << ") len=" << (f.b - f.a).norm() << " on path seg " << seg << "/"
+      << static_cast<int>(path_world.size()) - 1 << " (" << seg_kind << ", " << seg_len
+      << " vox) a_offgrid=" << off_grid(f.a) << " b_offgrid=" << off_grid(f.b) << " | cubes within 1 vox: "
+      << near.size();
+    std::shared_lock<std::shared_mutex> lk(map_manager_->get_map_mutex());
+    const openvdb::Int32Grid::ConstAccessor acc = map_manager_->get_inflated_accessor();
+    for (size_t k = 0; k < std::min<size_t>(near.size(), 4); ++k)
+    {
+        const openvdb::Coord ijk = openvdb::Coord::round(
+            tf->worldToIndex(openvdb::Vec3d(near[k].c.x(), near[k].c.y(), near[k].c.z())));
+        const int v = acc.getValue(ijk);
+        o << " | [" << ijk.x() << "," << ijk.y() << "," << ijk.z() << "] val=" << v << " ("
+          << (v <= 0 ? "now free" : v % static_cast<int>(VDBMap::FRONTIER_INFLATION_DELTA) > 0 ? "occ" : "frontier") << ") d_grown=" << near[k].grown
+          << " d_unit=" << near[k].unit;
+    }
+    RCLCPP_WARN(node_handle_->get_logger(), "[TrajOpt][SFC][SeedFail] %s", o.str().c_str());
 }
 
 bool TrajOptimizer::buildCorridor(const std::vector<Eigen::Vector3d> &path_world,
                                   const openvdb::CoordBBox &bbox,
                                   const std::vector<Eigen::Vector3d> &inflated_points,
-                                  gcopter::GCOPTER_PolytopeSFC::PolyhedraH &corridor_out) const
+                                  gcopter::GCOPTER_PolytopeSFC::PolyhedraH &corridor_out,
+                                  size_t *before_shortcut) const
 {
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
@@ -3031,6 +4099,7 @@ bool TrajOptimizer::buildCorridor(const std::vector<Eigen::Vector3d> &path_world
     const Eigen::Vector3d high_corner(wmax.x(), wmax.y(), wmax.z());
 
     auto stage_t = clock::now();
+    sfc_gen::CoverFailure cover_failure;
     sfc_gen::convexCover(path_world,
                          inflated_points,
                          low_corner - half_voxel,
@@ -3039,9 +4108,14 @@ bool TrajOptimizer::buildCorridor(const std::vector<Eigen::Vector3d> &path_world
                          corridor_range_,
                          corridor_out,
                          1.0e-6,
-                         box_obstacles_ ? half_voxel.x() - box_obstacle_tolerance_ : 0.0);
+                         box_obstacles_ ? half_voxel.x() - box_obstacle_tolerance_ : 0.0,
+                         &cover_failure);
     const double convex_cover_ms = ms_since(stage_t);
     const size_t corridor_before_shortcut = corridor_out.size();
+    if (before_shortcut != nullptr)
+    {
+        *before_shortcut = corridor_before_shortcut;
+    }
 
     if (corridor_out.empty())
     {
@@ -3054,6 +4128,10 @@ bool TrajOptimizer::buildCorridor(const std::vector<Eigen::Vector3d> &path_world
                     inflated_points.size(),
                     bbox.min().x(), bbox.min().y(), bbox.min().z(),
                     bbox.max().x(), bbox.max().y(), bbox.max().z());
+        if (box_obstacles_)
+        {
+            reportCoverFailure(path_world, inflated_points, cover_failure);
+        }
         return false;
     }
 

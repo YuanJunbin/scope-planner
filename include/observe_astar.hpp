@@ -87,7 +87,6 @@ public:
     void buildEscapeCorridor(const openvdb::Coord &start_ijk, double body_yaw);
     void clearEscapeCorridor();
 
-    void pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out);
     bool extractPathToGoal(const openvdb::Coord &goal_ijk, ReachLabel label);
 
     double getTargetYaw() const { return target_yaw_; }

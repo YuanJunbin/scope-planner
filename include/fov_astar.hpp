@@ -68,6 +68,23 @@ struct PreviewProgressStats
     int best_sample_index = -1;
 };
 
+// Diagnostics of the last goal search (FovAstar::search): how far it got
+// and which goal test rejected the certified states it closed.
+struct GoalSearchStats
+{
+    size_t closed_certified = 0;
+    size_t closed_contaminated = 0;
+    // Certified closed states within the safe sensing range of the target,
+    // those meeting the FOV test, and those also seeing it (ray clear).
+    size_t cert_in_range = 0;
+    size_t cert_fov_ok = 0;
+    size_t cert_visible = 0;
+    // Visible certified states the goal predicate rejected.
+    size_t cert_rejected = 0;
+    size_t open_left = 0;
+    double min_cert_dist = -1.0;  // closest certified closed state to the target (m)
+};
+
 enum class ReachLabel : uint8_t
 {
     CERTIFIED = 0,
@@ -150,11 +167,13 @@ public:
     void buildEscapeCorridor(const openvdb::Coord &start_ijk, double body_yaw);
     void clearEscapeCorridor();
 
-    void pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out);
     bool extractPathToGoal(const openvdb::Coord &goal_ijk, ReachLabel label);
     bool extractPathToClosedState(const openvdb::Coord &ijk, ReachLabel label);
     ReachLabel getLastPathLabel() const { return last_path_label_; }
     GoalSearchStopReason getLastGoalSearchStopReason() const { return last_goal_search_stop_reason_; }
+    const GoalSearchStats &getLastGoalSearchStats() const { return goal_search_stats_; }
+    double getActiveSafeRange() const { return active_safe_range_; }
+    double getActiveSafeMinRange() const { return active_safe_min_range_; }
     const std::vector<SearchGoalCandidate> &getCertifiedGoalCandidates() const
     {
         return certified_goal_candidates_;
@@ -274,4 +293,5 @@ private:
     std::vector<double> preview_sample_progress_;
     std::vector<std::vector<SearchGoalCandidate>> preview_progress_buckets_;
     PreviewProgressStats preview_progress_stats_;
+    GoalSearchStats goal_search_stats_;
 };

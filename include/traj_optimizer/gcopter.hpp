@@ -68,6 +68,18 @@ namespace gcopter
         int minPieces = 1;
     };
 
+    // Initial guess for the first pieces.size() polytopes, in place of the
+    // shortest-path guess: pieces per polytope, the knot at the end of each
+    // of those pieces (the last joins the next polytope) and the durations.
+    // Used to start from a known feasible trajectory, e.g. the remainder of
+    // the plan being executed.
+    struct InitialHead
+    {
+        Eigen::VectorXi pieces;
+        Eigen::Matrix3Xd points;
+        Eigen::VectorXd times;
+    };
+
     struct SetupOptions
     {
         std::vector<CorridorCellMeta> cellMeta;
@@ -75,6 +87,11 @@ namespace gcopter
         double observationYaw = 0.0;
         double observationYawWeight = 0.0;
         SeamAnchor seamAnchor;
+        InitialHead initialHead;
+        // The position penalty acts on each polytope shrunk inward by this
+        // margin (knots still use the original polytopes), so the soft
+        // penalty's residual violation stays inside the original polytope.
+        double positionMargin = 0.0;
     };
 
     struct DebugSnapshot
@@ -96,6 +113,8 @@ namespace gcopter
         int observationCellIndex = -1;
         int observationKnotIndex = -1;
 
+        // Whether setup accepted SetupOptions::initialHead.
+        bool hasInitialHead = false;
         Eigen::Matrix3Xd initialPoints;
         Eigen::VectorXd initialTimes;
         Eigen::VectorXd initialYawKnots;
@@ -150,6 +169,7 @@ namespace gcopter
         int temporalDim;
 
         double smoothEps;
+        double posMargin = 0.0;
         int integralRes;
         Eigen::VectorXd magnitudeBd;
         Eigen::VectorXd penaltyWt;
@@ -182,6 +202,8 @@ namespace gcopter
         double seamAnchorPositionWeight = 0.0;
         double seamAnchorYawWeight = 0.0;
         bool hasObservationCell = false;
+        bool hasInitialHead = false;
+        InitialHead initialHead;
         int observationCellIndex = -1;
         int observationKnotIndex = -1;
         double observationYaw = 0.0;
@@ -670,6 +692,7 @@ namespace gcopter
                                                    const Eigen::VectorXi &hIdx,
                                                    const PolyhedraH &hPolys,
                                                    const double &smoothFactor,
+                                                   const double &posMargin,
                                                    const int &integralResolution,
                                                    const Eigen::VectorXd &magnitudeBounds,
                                                    const Eigen::VectorXd &penaltyWeights,
@@ -765,7 +788,7 @@ namespace gcopter
                     for (int k = 0; k < K; k++)
                     {
                         outerNormal = hPolys[L].block<1, 3>(k, 0);
-                        violaPos = outerNormal.dot(pos) + hPolys[L](k, 3);
+                        violaPos = outerNormal.dot(pos) + hPolys[L](k, 3) + posMargin;
                         if (smoothedL1(violaPos, smoothFactor, violaPosPena, violaPosPenaD))
                         {
                             gradPos += weightPos * violaPosPenaD * outerNormal;
@@ -1014,7 +1037,7 @@ namespace gcopter
 
             attachPenaltyFunctional(obj.times, obj.minco.getCoeffs(),
                                     obj.hPolyIdx, obj.hPolytopes,
-                                    obj.smoothEps, obj.integralRes,
+                                    obj.smoothEps, obj.posMargin, obj.integralRes,
                                     obj.magnitudeBd, obj.penaltyWt, obj.flatmap,
                                     cost,
                                     obj.lastCostPos,
@@ -1457,6 +1480,7 @@ namespace gcopter
 
             polyN = hPolytopes.size();
             smoothEps = smoothingFactor;
+            posMargin = std::max(options.positionMargin, 0.0);
             integralRes = integralResolution;
             magnitudeBd = magnitudeBounds;
             penaltyWt = penaltyWeights;
@@ -1497,6 +1521,25 @@ namespace gcopter
             for (int i = 0; i < polyN; ++i)
             {
                 pieceIdx(i) = std::max(pieceIdx(i), std::max(cellMeta[i].minPieces, 1));
+            }
+            hasInitialHead = false;
+            const InitialHead &head = options.initialHead;
+            const int headPolys = static_cast<int>(head.pieces.size());
+            if (headPolys > 0 && headPolys < polyN && head.pieces.minCoeff() >= 1 &&
+                head.points.cols() == head.pieces.sum() && head.times.size() == head.pieces.sum() &&
+                head.times.minCoeff() > 0.0)
+            {
+                bool fits = true;
+                for (int i = 0; i < headPolys; ++i)
+                {
+                    fits = fits && head.pieces(i) >= std::max(cellMeta[i].minPieces, 1);
+                }
+                if (fits)
+                {
+                    pieceIdx.head(headPolys) = head.pieces;
+                    initialHead = head;
+                    hasInitialHead = true;
+                }
             }
             pieceN = pieceIdx.sum();
             if (pieceN <= 0)
@@ -1626,6 +1669,7 @@ namespace gcopter
             }
             snapshot.observationCellIndex = observationCellIndex;
             snapshot.observationKnotIndex = observationKnotIndex;
+            snapshot.hasInitialHead = hasInitialHead;
             snapshot.initialPoints = initialPointsSnapshot;
             snapshot.initialTimes = initialTimesSnapshot;
             snapshot.initialYawKnots = initialYawKnotsSnapshot;
@@ -1656,7 +1700,28 @@ namespace gcopter
             Eigen::Map<Eigen::VectorXd> tau(x.data(), temporalDim);
             Eigen::Map<Eigen::VectorXd> xi(x.data() + temporalDim, spatialDim);
 
-            setInitial(shortPath, allocSpeed, initMaxAcc, initTimeMargin, pieceIdx, points, times);
+            if (hasInitialHead)
+            {
+                // Head from the given guess; the rest from the shortest path,
+                // starting at the head's last knot.
+                const int m = static_cast<int>(initialHead.pieces.size());
+                const int hn = static_cast<int>(initialHead.points.cols());
+                Eigen::Matrix3Xd tailPath(3, polyN - m + 1);
+                tailPath.col(0) = initialHead.points.col(hn - 1);
+                tailPath.rightCols(polyN - m) = shortPath.rightCols(polyN - m);
+                Eigen::Matrix3Xd tailPoints;
+                Eigen::VectorXd tailTimes;
+                setInitial(tailPath, allocSpeed, initMaxAcc, initTimeMargin, pieceIdx.tail(polyN - m),
+                           tailPoints, tailTimes);
+                points.leftCols(hn) = initialHead.points;
+                points.rightCols(pieceN - 1 - hn) = tailPoints;
+                times.head(hn) = initialHead.times;
+                times.tail(pieceN - hn) = tailTimes;
+            }
+            else
+            {
+                setInitial(shortPath, allocSpeed, initMaxAcc, initTimeMargin, pieceIdx, points, times);
+            }
             backwardT(times, tau);
             backwardP(points, vPolyIdx, vPolytopes, xi);
             setInitialYaw(startYaw, goalYaw, initialYawGuessKnots, yawKnots);

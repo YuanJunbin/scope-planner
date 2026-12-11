@@ -245,48 +245,6 @@ int ConnectAstar::searchToGoalSet(const openvdb::Coord &start_ijk,
     return PATH_NOT_FOUND;
 }
 
-void ConnectAstar::pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out)
-{
-    sparse_path_out.clear();
-    if (path_nodes_.size() < 2)
-    {
-        return;
-    }
-
-    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
-    std::vector<openvdb::Coord> sparse;
-
-    openvdb::Coord anchor = path_nodes_.front();
-    sparse.push_back(anchor);
-
-    for (size_t i = 1; i < path_nodes_.size(); ++i)
-    {
-        bool clear = map_manager_->ray_all_inflated_clear_index_banded(anchor, path_nodes_[i]);
-
-        if (clear)
-        {
-            if (i == path_nodes_.size() - 1)
-            {
-                sparse.push_back(path_nodes_[i]);
-            }
-            continue;
-        }
-
-        anchor = path_nodes_[i - 1];
-        sparse.push_back(anchor);
-
-        if (i == path_nodes_.size() - 1)
-        {
-            sparse.push_back(path_nodes_[i]);
-        }
-    }
-
-    for (auto &c : sparse)
-    {
-        sparse_path_out.push_back(tf->indexToWorld(c));
-    }
-}
-
 bool ConnectAstar::isBlocked(const openvdb::Coord & /*coord*/,
                              int inflate_val, bool is_active) const
 {

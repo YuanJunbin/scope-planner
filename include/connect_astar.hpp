@@ -28,7 +28,6 @@ public:
                         const std::vector<openvdb::Coord> &goal_set);
     int searchToGoalSet(const openvdb::Coord &start_pt,
                         const std::vector<GoalSeed> &goal_seeds);
-    void pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out);
 
 protected:
     bool isBlocked(const openvdb::Coord &coord, int inflate_val, bool is_active) const override;

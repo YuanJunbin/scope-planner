@@ -270,6 +270,7 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
     contaminated_goal_candidates_.clear();
     last_path_label_ = ReachLabel::CERTIFIED;
     last_goal_search_stop_reason_ = GoalSearchStopReason::NONE;
+    goal_search_stats_ = GoalSearchStats{};
     resetPreviewProgressResults();
 
     if (!map_manager_)
@@ -348,13 +349,44 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
             updatePreviewProgressBuckets(cur, occ_acc);
         }
 
-        if (isGoalWithAccessor(cur->ijk, target_world_, occ_acc))
+        // isGoalWithAccessor, split to count which test rejects a state.
+        const bool cur_certified = cur->label == ReachLabel::CERTIFIED;
+        const openvdb::Vec3d cur_world = map_manager_->get_grid_transform()->indexToWorld(cur->ijk);
+        bool cur_is_goal = false;
+        {
+            const double dist = (cur_world - target_world_).length();
+            if (cur_certified)
+            {
+                ++goal_search_stats_.closed_certified;
+                if (goal_search_stats_.min_cert_dist < 0.0 || dist < goal_search_stats_.min_cert_dist)
+                {
+                    goal_search_stats_.min_cert_dist = dist;
+                }
+                if (dist < active_safe_range_)
+                {
+                    ++goal_search_stats_.cert_in_range;
+                }
+            }
+            else
+            {
+                ++goal_search_stats_.closed_contaminated;
+            }
+            if (evaluateFov(cur_world, target_world_).satisfied)
+            {
+                goal_search_stats_.cert_fov_ok += cur_certified ? 1 : 0;
+                cur_is_goal = rayTraceClearWithAccessor(sensorWorldForTarget(cur_world, target_world_),
+                                                        target_world_, occ_acc);
+                goal_search_stats_.cert_visible += (cur_certified && cur_is_goal) ? 1 : 0;
+            }
+        }
+        if (cur_is_goal)
         {
             const SearchGoalCandidate candidate{cur->ijk, cur->g_score};
             const bool candidate_accepted =
                 !goal_candidate_predicate_ || goal_candidate_predicate_(candidate, cur->label);
             if (!candidate_accepted)
             {
+                goal_search_stats_.cert_rejected += cur_certified ? 1 : 0;
                 continue;
             }
 
@@ -407,6 +439,7 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
             if (elapsed > max_search_time_)
             {
                 last_goal_search_stop_reason_ = GoalSearchStopReason::TIME_LIMIT;
+                goal_search_stats_.open_left = open_set.size();
                 if (best_certified_goal != nullptr)
                 {
                     backtrackLabeled(best_certified_goal);
@@ -568,48 +601,6 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
         last_goal_search_stop_reason_ = GoalSearchStopReason::EXHAUSTED_NO_GOAL;
     }
     return PATH_NOT_FOUND;
-}
-
-void FovAstar::pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out)
-{
-    sparse_path_out.clear();
-    if (path_nodes_.size() < 2)
-    {
-        return;
-    }
-
-    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
-    std::vector<openvdb::Coord> sparse;
-
-    openvdb::Coord anchor = path_nodes_.front();
-    sparse.push_back(anchor);
-
-    for (size_t i = 1; i < path_nodes_.size(); ++i)
-    {
-        bool clear = map_manager_->ray_all_inflated_clear_index_banded(anchor, path_nodes_[i]);
-
-        if (clear)
-        {
-            if (i == path_nodes_.size() - 1)
-            {
-                sparse.push_back(path_nodes_[i]);
-            }
-            continue;
-        }
-
-        anchor = path_nodes_[i - 1];
-        sparse.push_back(anchor);
-
-        if (i == path_nodes_.size() - 1)
-        {
-            sparse.push_back(path_nodes_[i]);
-        }
-    }
-
-    for (auto &c : sparse)
-    {
-        sparse_path_out.push_back(tf->indexToWorld(c));
-    }
 }
 
 // Core FOV evaluation: given a candidate body position (world frame),

@@ -143,8 +143,8 @@
 
     # Trajectory optimizer (GCOPTER-style backend on top of searched path)
     traj_opt.corridor_progress: 1.0
-    traj_opt.corridor_range: 1.5
-    traj_opt.corridor_padding_vox: 5
+    traj_opt.corridor_range: 1.0
+    traj_opt.box_obstacle_tolerance: -1.0e-3   # FIRI obstacle cubes grown by 1 mm (negative = grow)
     traj_opt.strict_traj: false
     traj_opt.snapshot.enable: false
     traj_opt.snapshot.dir: "/tmp/ffa_planner/snapshots"
@@ -153,6 +153,7 @@
     traj_opt.jerk_weight: 0.01
     traj_opt.length_per_piece: 0.5
     traj_opt.smoothing_eps: 1.0e-2
+    traj_opt.position_margin: 3.0e-3   # position penalty on polytopes shrunk by this, so the trajectory stays inside them
     traj_opt.integral_resolution: 32
     traj_opt.rel_cost_tol: 1.0e-3
     traj_opt.yaw_smooth_weight: 1.0
@@ -161,6 +162,11 @@
     traj_opt.init_alloc_speed_ratio: 1.0
     traj_opt.init_max_acc: 3.0
     traj_opt.init_time_margin: 1.0
+    # Braking head inherited when a replan leaves a plan in flight:
+    # deceleration bound (m/s^2), time margin, at-rest speed (m/s).
+    traj_opt.brake_acc: 3.0
+    traj_opt.brake_time_margin: 1.2
+    traj_opt.brake_min_speed: 0.05
     traj_opt.stitched_seam_pos_weight: 1.0e+4
     traj_opt.stitched_seam_yaw_weight: 1.0e+4
     traj_opt.visibility_overlap_min_radius: 0.05

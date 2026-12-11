@@ -127,6 +127,17 @@ if(BUILD_TESTING)
   target_include_directories(test_gcopter_degenerate_cell PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/traj_optimizer ${EIGEN3_INCLUDE_DIR})
   add_test(NAME test_gcopter_degenerate_cell COMMAND test_gcopter_degenerate_cell)
+  # Search -> shortening -> corridor on random voxel maps.
+  add_executable(test_shorten_los test/test_shorten_los.cpp)
+  target_include_directories(test_shorten_los PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${EIGEN3_INCLUDE_DIR})
+  target_link_libraries(test_shorten_los OpenVDB::openvdb)
+  ament_target_dependencies(test_shorten_los vdb_edt)
+  add_test(NAME test_shorten_los COMMAND test_shorten_los)
+  # Offline replay of [TrajOpt][Bad] dumps (a tool, not a test).
+  add_executable(replay_gcopter test/replay_gcopter.cpp)
+  target_include_directories(replay_gcopter PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/include/traj_optimizer ${EIGEN3_INCLUDE_DIR})
 endif()
 
 ament_package()

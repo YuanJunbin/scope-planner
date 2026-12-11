@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <queue>
+#include <sstream>
 #include <type_traits>
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/filters/filter.h>
@@ -223,6 +225,13 @@ void FFAPlannerNode::initialize()
     observe_astar_.setClearanceSoftCost(clearance_soft_cost_multiplier_);
     connect_astar_.setClearanceSoftCost(clearance_soft_cost_multiplier_);
 
+    // The strict shortener and the corridor builder must agree on the
+    // obstacle cubes.
+    const double cube_growth = traj_optimizer_ ? traj_optimizer_->obstacleCubeGrowth() : 0.0;
+    fov_astar_.setCorridorCubeGrowth(cube_growth);
+    observe_astar_.setCorridorCubeGrowth(cube_growth);
+    connect_astar_.setCorridorCubeGrowth(cube_growth);
+
     occlusion_analyzer_.initialize(node_handle_, map_manager_, fov_cfg_, world_frame_id_);
 
     RCLCPP_INFO(node_handle_->get_logger(),
@@ -416,6 +425,8 @@ void FFAPlannerNode::setup_parameters()
     param_set("vis_traj_optimizer", true, vis_traj_optimizer_);
 
     param_set("local_timer_period", 0.5, local_timer_period_);
+    param_set("continuation_horizon", 1.0, continuation_horizon_);
+    param_set("continuation_dt", 0.1, continuation_dt_);
 
     param_set("global_astar_allocate_num", 5000000, global_astar_allocate_num_);
     param_set("global_astar_max_search_time", 0.0, global_astar_max_search_time_);
@@ -536,9 +547,13 @@ bool FFAPlannerNode::getRobotPose(Eigen::Vector3d &pos_out, double &yaw_out) con
 // We keep the logic deliberately simple (no staleness / divergence checks)
 // so it's easy to reason about. The only fallback case in practice is the
 // very first plan after startup, before any trajectory has been published.
-bool FFAPlannerNode::getPlanStartState(Eigen::Vector3d &pos, double &yaw) const
+bool FFAPlannerNode::getPlanStartState(Eigen::Vector3d &pos, double &yaw, LookaheadState *used) const
 {
     const LookaheadState s = getLookaheadState();
+    if (used != nullptr)
+    {
+        *used = s;
+    }
     if (s.valid)
     {
         pos = s.pos;
@@ -1090,21 +1105,32 @@ void FFAPlannerNode::globalPlannerLoop()
                         "[%.2f, %.2f, %.2f]",
                         start_pos.x(), start_pos.y(), start_pos.z());
         }
-        else if (!getPlanStartState(start_pos, start_yaw))
+        else
         {
-            RCLCPP_WARN(node_handle_->get_logger(),
-                        "[Global] plan-start pose not ready, will retry...");
-            if (new_goal)
+            LookaheadState global_start_la;
+            if (!getPlanStartState(start_pos, start_yaw, &global_start_la))
             {
-                has_new_goal_.store(true);
+                RCLCPP_WARN(node_handle_->get_logger(),
+                            "[Global] plan-start pose not ready, will retry...");
+                if (new_goal)
+                {
+                    has_new_goal_.store(true);
+                }
+                if (replan)
+                {
+                    need_global_replan_.store(true);
+                }
+                global_status_.store(GlobalStatus::IDLE);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
             }
-            if (replan)
+            // Start where the local replans do: the end of the executing
+            // plan's committed segment, when it has one.
+            std::lock_guard<std::mutex> lock(committed_end_mtx_);
+            if (committed_end_valid_ && committed_end_traj_id_ == global_start_la.traj_id)
             {
-                need_global_replan_.store(true);
+                start_pos = committed_end_;
             }
-            global_status_.store(GlobalStatus::IDLE);
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            continue;
         }
 
         Eigen::Vector3d goal;
@@ -1381,7 +1407,7 @@ void FFAPlannerNode::localTimerCallback()
 
         Eigen::Vector3d plan_start_pos;
         double plan_start_yaw = 0.0;
-        if (!getPlanStartState(plan_start_pos, plan_start_yaw))
+        if (!getPlanStartWithCommitment(plan_start_pos, plan_start_yaw))
         {
             break;
         }
@@ -1465,16 +1491,40 @@ void FFAPlannerNode::localTimerCallback()
                     anchor_reached = stitch_vp1_reached_;
                 }
 
+                // The root goal reachable mid-flight ends exploration: the
+                // anchor and the preview are moot, so drop them now and fall
+                // through to the clear-path branch, which connects to the
+                // goal (leaving the current plan by its braking stretch).
+                bool goal_cleared = false;
                 if (!anchor_reached)
                 {
-                    RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1500,
-                                         "[Local] Flying preview plan for %s node %llu, waiting for anchor arrival",
-                                         subgoalTypeStr(leaf->type),
-                                         static_cast<unsigned long long>(leaf->node_id));
-                    break;
+                    if (leaf->type == SubgoalType::ROOT_GOAL &&
+                        rootGoalClearedInFlight(*leaf, effective_plan_start_pos))
+                    {
+                        const LookaheadState la = getLookaheadState();
+                        RCLCPP_INFO(node_handle_->get_logger(),
+                                    "[Local] Root goal reachable mid-flight; dropping the preview plan and "
+                                    "connecting to the goal from lookahead [%.2f, %.2f, %.2f] (v=%.2f, traj=%lu, "
+                                    "t=%.2fs)",
+                                    la.pos.x(), la.pos.y(), la.pos.z(), la.vel.norm(),
+                                    static_cast<unsigned long>(la.traj_id), la.t_eval);
+                        clearSecondaryFovPlanVis(vis_layer);
+                        clearNodeExecutionState(*leaf);
+                        occlusion_analyzer_.reset();
+                        goal_cleared = true;
+                    }
+                    else
+                    {
+                        RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1500,
+                                             "[Local] Flying preview plan for %s node %llu, waiting for anchor arrival",
+                                             subgoalTypeStr(leaf->type),
+                                             static_cast<unsigned long long>(leaf->node_id));
+                        break;
+                    }
                 }
 
-                if (handleRecedingPreviewAnchorReached(*leaf,
+                if (!goal_cleared &&
+                    handleRecedingPreviewAnchorReached(*leaf,
                                                        vis_layer,
                                                        plan_start_pos,
                                                        plan_start_yaw))
@@ -1482,7 +1532,7 @@ void FFAPlannerNode::localTimerCallback()
                     break;
                 }
 
-                if (isHitPointCleared(leaf->active_plan_hit_point))
+                if (!goal_cleared && isHitPointCleared(leaf->active_plan_hit_point))
                 {
                     const LookaheadState la = getLookaheadState();
                     RCLCPP_INFO(node_handle_->get_logger(),
@@ -2043,13 +2093,13 @@ void FFAPlannerNode::localTimerCallback()
                         ? primary_exec_path_short
                         : std::vector<openvdb::Vec3d>{plan_start_world, primary_viewpoint};
 
+                // g1 = h: the primary anchor was searched against the hit point,
+                // so its visibility cell and yaw use that same point.
                 PreviewProgressWindow primary_anchor_progress;
-                buildPreviewProgressWindow(primary_viewpoint,
-                                           local_guidance_path,
-                                           hit.hit_pt,
-                                           fov_stitch_lookahead_dist_,
-                                           FovClearProfileKind::STANDARD,
-                                           primary_anchor_progress);
+                primary_anchor_progress.valid = true;
+                primary_anchor_progress.window_start = hit.hit_pt;
+                primary_anchor_progress.window_end = hit.hit_pt;
+                primary_anchor_progress.predicted_clear_point = hit.hit_pt;
 
                 if (!publishRecedingPreviewFromAnchor(*leaf,
                                                        vis_layer,
@@ -2463,7 +2513,7 @@ void FFAPlannerNode::handleObserveFailure(SubgoalNode &leaf, VisLayer layer, con
 
     Eigen::Vector3d plan_start_pos;
     double plan_start_yaw = 0.0;
-    if (!getPlanStartState(plan_start_pos, plan_start_yaw))
+    if (!getPlanStartWithCommitment(plan_start_pos, plan_start_yaw))
     {
         return;
     }
@@ -2587,7 +2637,7 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
 
     Eigen::Vector3d plan_start_pos;
     double plan_start_yaw = 0.0;
-    if (!getPlanStartState(plan_start_pos, plan_start_yaw))
+    if (!getPlanStartWithCommitment(plan_start_pos, plan_start_yaw))
     {
         return;
     }
@@ -3519,6 +3569,31 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
                          .count();
     fov_astar_.clearGoalCandidatePredicate();
 
+    // Completeness diagnostic: no certified viewpoint for this target. Which
+    // goal test rejected the certified states the search closed, and whether
+    // it stopped on its time limit or exhausted the certified region.
+    if (fov_astar_.getCertifiedGoalCandidates().empty())
+    {
+        const GoalSearchStats &st = fov_astar_.getLastGoalSearchStats();
+        const GoalSearchStopReason stop = fov_astar_.getLastGoalSearchStopReason();
+        const char *stop_str = stop == GoalSearchStopReason::TIME_LIMIT          ? "time_limit"
+                               : stop == GoalSearchStopReason::EXHAUSTED         ? "exhausted"
+                               : stop == GoalSearchStopReason::EXHAUSTED_NO_GOAL ? "exhausted_no_goal"
+                                                                                  : "none";
+        const openvdb::Vec3d start_world = grid_tf->indexToWorld(search_start_ijk);
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[FOV][Diag] no certified viewpoint | %s hit [%.2f, %.2f, %.2f] from [%.2f, %.2f, %.2f] | "
+                    "stop=%s %.1f ms open_left=%zu | closed cert=%zu cont=%zu | cert in_range=%zu fov_ok=%zu "
+                    "visible=%zu rejected=%zu | nearest cert %.2f m (range %.2f..%.2f) | contaminated goals=%zu",
+                    profile_kind == FovClearProfileKind::STANDARD ? "standard" : "tight",
+                    target_hit.x(), target_hit.y(), target_hit.z(),
+                    start_world.x(), start_world.y(), start_world.z(),
+                    stop_str, elapsed_ms_out, st.open_left, st.closed_certified, st.closed_contaminated,
+                    st.cert_in_range, st.cert_fov_ok, st.cert_visible, st.cert_rejected, st.min_cert_dist,
+                    fov_astar_.getActiveSafeMinRange(), fov_astar_.getActiveSafeRange(),
+                    fov_astar_.getContaminatedGoalCandidates().size());
+    }
+
     if (publish_debug_tree && vis_fov_debug_tree_)
     {
         auto tree_mk = fov_astar_.getDebugTreeMarker(world_frame_id_);
@@ -4022,7 +4097,8 @@ std::vector<openvdb::Vec3d> FFAPlannerNode::prefixPathToPoint(
 }
 
 bool FFAPlannerNode::rayTraceClearKnownOcc(const openvdb::Vec3d &sensor_world,
-                                           const openvdb::Vec3d &target_world) const
+                                           const openvdb::Vec3d &target_world,
+                                           RayDiag *diag) const
 {
     // Exact Amanatides-Woo traversal (see ray_trace_util.h): the former
     // max-axis sampler could skip thin inclined slabs the segment crosses.
@@ -4036,13 +4112,29 @@ bool FFAPlannerNode::rayTraceClearKnownOcc(const openvdb::Vec3d &sensor_world,
             float logodds = 0.0f;
             const bool active =
                 map_manager_->query_log_odds_at_index(vox, logodds, occ_acc);
-            return active && logodds > 0.0f;
+            const bool blocks = active && logodds > 0.0f;
+            if (diag != nullptr)
+            {
+                if (!active)
+                {
+                    diag->unknown.push_back(vox);
+                }
+                if (blocks)
+                {
+                    diag->blocked = true;
+                    diag->blocker = vox;
+                    diag->blocker_logodds = logodds;
+                }
+            }
+            return blocks;
         });
 }
 
 bool FFAPlannerNode::isTargetClearableFromAnchor(const openvdb::Vec3d &anchor_body_world,
                                                  const openvdb::Vec3d &target_world,
-                                                 FovClearProfileKind profile_kind) const
+                                                 FovClearProfileKind profile_kind,
+                                                 bool *geometry_ok,
+                                                 RayDiag *ray) const
 {
     const double dx = target_world.x() - anchor_body_world.x();
     const double dy = target_world.y() - anchor_body_world.y();
@@ -4053,15 +4145,22 @@ bool FFAPlannerNode::isTargetClearableFromAnchor(const openvdb::Vec3d &anchor_bo
     }
     return isTargetClearableFromAnchorYaw(anchor_body_world, target_world,
                                           profile_kind, psi_body,
-                                          /*check_horizontal=*/false);
+                                          /*check_horizontal=*/false,
+                                          geometry_ok, ray);
 }
 
 bool FFAPlannerNode::isTargetClearableFromAnchorYaw(const openvdb::Vec3d &anchor_body_world,
                                                     const openvdb::Vec3d &target_world,
                                                     FovClearProfileKind profile_kind,
                                                     double psi_body,
-                                                    bool check_horizontal) const
+                                                    bool check_horizontal,
+                                                    bool *geometry_ok,
+                                                    RayDiag *ray) const
 {
+    if (geometry_ok != nullptr)
+    {
+        *geometry_ok = false;
+    }
     const FovClearProfile &profile =
         (profile_kind == FovClearProfileKind::STANDARD) ? fov_standard_profile_ : fov_tight_profile_;
 
@@ -4129,7 +4228,177 @@ bool FFAPlannerNode::isTargetClearableFromAnchorYaw(const openvdb::Vec3d &anchor
         }
     }
 
-    return rayTraceClearKnownOcc(sensor_world, target_world);
+    if (geometry_ok != nullptr)
+    {
+        *geometry_ok = true;
+    }
+    return rayTraceClearKnownOcc(sensor_world, target_world, ray);
+}
+
+FFAPlannerNode::ViewpointCheck FFAPlannerNode::checkViewpointByCellStandard(
+    const openvdb::Vec3d &viewpoint, const openvdb::Vec3d &target) const
+{
+    // The same three conditions, on the same voxel centre, as
+    // VisibilityCellBuilder::build applies to each voxel of the cell.
+    ViewpointCheck check;
+    const auto tf = map_manager_->get_grid_transform();
+    const openvdb::Vec3d body = tf->indexToWorld(openvdb::Coord::round(tf->worldToIndex(viewpoint)));
+    const Eigen::Vector3d body_eig(body.x(), body.y(), body.z());
+    check.logodds_known = map_manager_->query_log_odds_at_world(body_eig, check.logodds);
+    if (!map_manager_->query_is_inflated_at_world(body_eig, check.inflate_val))
+    {
+        check.inflate_val = 0;
+    }
+    isTargetClearableFromAnchor(body, target, FovClearProfileKind::STANDARD, &check.geometry_ok, &check.ray);
+    return check;
+}
+
+void FFAPlannerNode::recordViewpointSelection(const openvdb::Vec3d &viewpoint,
+                                              const openvdb::Vec3d &target) const
+{
+    const ViewpointCheck check = checkViewpointByCellStandard(viewpoint, target);
+    ViewpointSelectRecord rec;
+    rec.viewpoint = openvdb::Coord::round(map_manager_->get_grid_transform()->worldToIndex(viewpoint));
+    rec.target = target;
+    rec.stamp = node_handle_->now();
+    rec.pass = check.pass();
+    rec.ray_unknown = check.ray.unknown;
+    if (viewpoint_select_records_.size() >= 32)
+    {
+        viewpoint_select_records_.erase(viewpoint_select_records_.begin());
+    }
+    viewpoint_select_records_.push_back(rec);
+
+    const int occ_n = check.inflate_val % VDBMap::FRONTIER_INFLATION_DELTA;
+    const int frontier_n = check.inflate_val / VDBMap::FRONTIER_INFLATION_DELTA;
+    if (rec.pass)
+    {
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[VisDiag] select vp [%.2f, %.2f, %.2f] target [%.2f, %.2f, %.2f]: cell standard PASS "
+                    "(%zu unknown voxels on the ray)",
+                    viewpoint.x(), viewpoint.y(), viewpoint.z(), target.x(), target.y(), target.z(),
+                    rec.ray_unknown.size());
+    }
+    else
+    {
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[VisDiag] select vp [%.2f, %.2f, %.2f] target [%.2f, %.2f, %.2f]: cell standard FAIL | "
+                    "logodds %s %.2f, inflation occ %d frontier %d, geometry %s, ray %s [%d,%d,%d] logodds %.2f",
+                    viewpoint.x(), viewpoint.y(), viewpoint.z(), target.x(), target.y(), target.z(),
+                    check.logodds_known ? "known" : "UNKNOWN", check.logodds, occ_n, frontier_n,
+                    check.geometry_ok ? "ok" : "FAIL", check.ray.blocked ? "BLOCKED by" : "clear",
+                    check.ray.blocker.x(), check.ray.blocker.y(), check.ray.blocker.z(),
+                    check.ray.blocker_logodds);
+    }
+}
+
+void FFAPlannerNode::diagnoseViewpointNotVisible(const openvdb::Vec3d &viewpoint,
+                                                 const openvdb::Vec3d &target) const
+{
+    const auto tf = map_manager_->get_grid_transform();
+    const openvdb::Coord vp_ijk = openvdb::Coord::round(tf->worldToIndex(viewpoint));
+    const ViewpointCheck now = checkViewpointByCellStandard(viewpoint, target);
+    const ViewpointSelectRecord *rec = nullptr;
+    for (auto it = viewpoint_select_records_.rbegin(); it != viewpoint_select_records_.rend(); ++it)
+    {
+        if (it->viewpoint == vp_ijk)
+        {
+            rec = &*it;
+            break;
+        }
+    }
+    const int occ_n = now.inflate_val % VDBMap::FRONTIER_INFLATION_DELTA;
+    const int frontier_n = now.inflate_val / VDBMap::FRONTIER_INFLATION_DELTA;
+
+    // Nearest occupied voxel around the viewpoint, when it is occ-inflated.
+    openvdb::Coord near_occ(0, 0, 0);
+    float near_occ_logodds = 0.0f;
+    int near_occ_d2 = -1;
+    if (occ_n > 0)
+    {
+        std::shared_lock<std::shared_mutex> map_lk(map_manager_->get_map_mutex());
+        openvdb::FloatGrid::ConstAccessor occ_acc = map_manager_->get_logocc_accessor();
+        const int r = 10;
+        for (int dx = -r; dx <= r; ++dx)
+            for (int dy = -r; dy <= r; ++dy)
+                for (int dz = -r; dz <= r; ++dz)
+                {
+                    float lo = 0.0f;
+                    const openvdb::Coord c = vp_ijk.offsetBy(dx, dy, dz);
+                    const int d2 = dx * dx + dy * dy + dz * dz;
+                    if (map_manager_->query_log_odds_at_index(c, lo, occ_acc) && lo > 0.0f &&
+                        (near_occ_d2 < 0 || d2 < near_occ_d2))
+                    {
+                        near_occ_d2 = d2;
+                        near_occ = c;
+                        near_occ_logodds = lo;
+                    }
+                }
+    }
+
+    const bool same_target = rec != nullptr && (rec->target - target).length() < 1.0e-6;
+    bool blocker_was_unknown = false;
+    if (rec != nullptr && now.ray.blocked)
+    {
+        blocker_was_unknown =
+            std::find(rec->ray_unknown.begin(), rec->ray_unknown.end(), now.ray.blocker) != rec->ray_unknown.end();
+    }
+
+    const char *cls = "?";
+    if (rec == nullptr)
+    {
+        cls = "NO_SELECT_RECORD";
+    }
+    else if (!rec->pass)
+    {
+        cls = "STANDARD_MISMATCH (failed the cell standard when selected)";
+    }
+    else if (!same_target)
+    {
+        cls = "TARGET_CHANGED (cell target is not the one the viewpoint was selected for)";
+    }
+    else if (now.pass())
+    {
+        cls = "PASSES_NOW (the viewpoint voxel meets the cell standard; the cell failed for another reason)";
+    }
+    else if (!now.logodds_known)
+    {
+        cls = "VP_UNKNOWN (viewpoint voxel has no occupancy evidence)";
+    }
+    else if (now.logodds > 0.0f)
+    {
+        cls = "FLIP (viewpoint voxel became occupied)";
+    }
+    else if (occ_n > 0)
+    {
+        cls = "FLIP (a voxel near the viewpoint became occupied; viewpoint now occ-inflated)";
+    }
+    else if (frontier_n > 0)
+    {
+        cls = "FRONTIER (viewpoint now frontier-inflated)";
+    }
+    else if (!now.geometry_ok)
+    {
+        cls = "GEOMETRY (range or view angle, unexpected)";
+    }
+    else if (now.ray.blocked)
+    {
+        cls = blocker_was_unknown ? "NEW_OBSERVATION (ray blocker was unknown when selected)"
+                                  : "FLIP (ray blocker was known free when selected)";
+    }
+
+    RCLCPP_WARN(node_handle_->get_logger(),
+                "[VisDiag] cell vp [%.2f, %.2f, %.2f] ijk [%d,%d,%d] target [%.2f, %.2f, %.2f] | class=%s | "
+                "selected %.2f s ago | now: logodds %s %.2f, inflation occ %d frontier %d, geometry %s, "
+                "ray %s [%d,%d,%d] logodds %.2f | nearest occupied [%d,%d,%d] logodds %.2f at %.1f voxels",
+                viewpoint.x(), viewpoint.y(), viewpoint.z(), vp_ijk.x(), vp_ijk.y(), vp_ijk.z(),
+                target.x(), target.y(), target.z(), cls,
+                rec != nullptr ? (node_handle_->now() - rec->stamp).seconds() : -1.0,
+                now.logodds_known ? "known" : "UNKNOWN", now.logodds, occ_n, frontier_n,
+                now.geometry_ok ? "ok" : "FAIL", now.ray.blocked ? "BLOCKED by" : "clear",
+                now.ray.blocker.x(), now.ray.blocker.y(), now.ray.blocker.z(), now.ray.blocker_logodds,
+                near_occ.x(), near_occ.y(), near_occ.z(), near_occ_logodds,
+                near_occ_d2 >= 0 ? std::sqrt(static_cast<double>(near_occ_d2)) : -1.0);
 }
 
 bool FFAPlannerNode::buildVisibilityAnchorCell(const openvdb::Vec3d &witness_viewpoint,
@@ -4295,41 +4564,15 @@ bool FFAPlannerNode::buildPreviewProgressWindow(
     const double step = std::max(voxel_size_, 1.0e-3);
     const double window_len = std::min(std::max(lookahead_dist, step), total_len);
     const openvdb::Vec3d window_end = samplePointAlongPath(tail, window_len);
-    std::vector<openvdb::Vec3d> window_path = prefixPathToPoint(tail, window_end);
-    const double actual_len = pathLengthWorld(window_path);
-    if (actual_len <= 1.0e-6)
-    {
-        return false;
-    }
+    const std::vector<openvdb::Vec3d> window_path = prefixPathToPoint(tail, window_end);
 
-    window_out.window_start = window_path.front();
-    window_out.window_end = window_path.back();
-    window_out.predicted_clear_point = window_out.window_start;
-    window_out.predicted_clear_distance = 0.0;
-    window_out.valid = true;
-
-    for (double d = step; d < actual_len; d += step)
-    {
-        window_out.samples.push_back(samplePointAlongPath(window_path, d));
-        window_out.sample_progress.push_back(d);
-    }
-    window_out.samples.push_back(window_out.window_end);
-    window_out.sample_progress.push_back(actual_len);
-
-    for (size_t rev = window_out.samples.size(); rev > 0; --rev)
-    {
-        const size_t i = rev - 1;
-        if (isTargetClearableFromAnchor(anchor_viewpoint,
-                                        window_out.samples[i],
-                                        profile_kind))
-        {
-            window_out.predicted_clear_point = window_out.samples[i];
-            window_out.predicted_clear_distance = window_out.sample_progress[i];
-            return true;
-        }
-    }
-
-    return true;
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    return fillPreviewProgressWindow(anchor_viewpoint,
+                                     window_path,
+                                     openvdb::Coord::round(tf->worldToIndex(window_start)),
+                                     openvdb::Coord::round(tf->worldToIndex(window_end)),
+                                     profile_kind,
+                                     window_out);
 }
 
 bool FFAPlannerNode::buildPreviewProgressWindowToTarget(
@@ -4358,28 +4601,65 @@ bool FFAPlannerNode::buildPreviewProgressWindowToTarget(
         return false;
     }
 
-    std::vector<openvdb::Vec3d> window_path =
+    const std::vector<openvdb::Vec3d> window_path =
         prefixPathToPoint(tail, samplePointAlongPath(tail, end_progress));
+
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    return fillPreviewProgressWindow(anchor_viewpoint,
+                                     window_path,
+                                     openvdb::Coord::round(tf->worldToIndex(window_start)),
+                                     openvdb::Coord::round(tf->worldToIndex(window_end)),
+                                     profile_kind,
+                                     window_out);
+}
+
+// Observation targets are voxel centres. The window runs from the start voxel
+// to the end voxel; each sample in between is the voxel that a point of the
+// guidance polyline lies in, taken once and in guidance order.
+bool FFAPlannerNode::fillPreviewProgressWindow(
+    const openvdb::Vec3d &anchor_viewpoint,
+    const std::vector<openvdb::Vec3d> &window_path,
+    const openvdb::Coord &start_ijk,
+    const openvdb::Coord &end_ijk,
+    FovClearProfileKind profile_kind,
+    PreviewProgressWindow &window_out) const
+{
+    window_out = PreviewProgressWindow{};
     const double actual_len = pathLengthWorld(window_path);
     if (actual_len <= 1.0e-6)
     {
         return false;
     }
 
-    window_out.window_start = window_path.front();
-    window_out.window_end = window_path.back();
-    window_out.predicted_clear_point = window_out.window_start;
-    window_out.predicted_clear_distance = 0.0;
-    window_out.valid = true;
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    std::unordered_set<openvdb::Coord, CoordHash> seen{start_ijk};
+    const auto add_sample = [&](const openvdb::Coord &ijk, double progress)
+    {
+        if (seen.insert(ijk).second)
+        {
+            window_out.samples.push_back(tf->indexToWorld(ijk));
+            window_out.sample_progress.push_back(progress);
+        }
+    };
 
     const double step = std::max(voxel_size_, 1.0e-3);
     for (double d = step; d < actual_len; d += step)
     {
-        window_out.samples.push_back(samplePointAlongPath(window_path, d));
-        window_out.sample_progress.push_back(d);
+        add_sample(openvdb::Coord::round(
+                       tf->worldToIndex(samplePointAlongPath(window_path, d))),
+                   d);
     }
-    window_out.samples.push_back(window_out.window_end);
-    window_out.sample_progress.push_back(actual_len);
+    add_sample(end_ijk, actual_len);
+    if (window_out.samples.empty())
+    {
+        return false;
+    }
+
+    window_out.window_start = tf->indexToWorld(start_ijk);
+    window_out.window_end = window_out.samples.back();
+    window_out.predicted_clear_point = window_out.window_start;
+    window_out.predicted_clear_distance = 0.0;
+    window_out.valid = true;
 
     for (size_t rev = window_out.samples.size(); rev > 0; --rev)
     {
@@ -4729,6 +5009,7 @@ bool FFAPlannerNode::buildCertifiedPreviewSegment(
     plan_out.progress = search_window;
     plan_out.progress.predicted_clear_point = best.clear_point;
     plan_out.progress.predicted_clear_distance = best.clear_distance;
+    recordViewpointSelection(best.viewpoint, best.clear_point);
     RCLCPP_INFO(node_handle_->get_logger(),
                 "[Preview] search-time incumbent selected progress %.2fm/%.2fm "
                 "from bucketed certified VPs (closed_certified=%zu, ray_checks=%zu, "
@@ -4754,8 +5035,14 @@ bool FFAPlannerNode::publishRecedingPreviewFromAnchor(
     const PreviewSegmentPlan &next_preview,
     double start_yaw,
     bool allow_optimization,
-    const char *log_prefix)
+    const char *log_prefix,
+    bool inherit_corridor,
+    bool *anchor_cell_unavailable)
 {
+    if (anchor_cell_unavailable != nullptr)
+    {
+        *anchor_cell_unavailable = false;
+    }
     if (!next_preview.valid || entry_path_short.empty() ||
         next_preview.exec_path.size() < 2)
     {
@@ -4779,8 +5066,13 @@ bool FFAPlannerNode::publishRecedingPreviewFromAnchor(
                                       next_preview,
                                       start_yaw,
                                       allow_optimization,
-                                      preview_exec))
+                                      preview_exec,
+                                      inherit_corridor))
     {
+        if (anchor_cell_unavailable != nullptr)
+        {
+            *anchor_cell_unavailable = preview_exec.anchor_cell_unavailable;
+        }
         clearSecondaryFovPlanVis(layer);
         return false;
     }
@@ -5155,6 +5447,7 @@ bool FFAPlannerNode::handleRecedingPreviewAnchorReached(
         entry_short = entry_raw;
     }
 
+    bool anchor_cell_unavailable = false;
     const bool published =
         publishRecedingPreviewFromAnchor(leaf,
                                          layer,
@@ -5166,7 +5459,23 @@ bool FFAPlannerNode::handleRecedingPreviewAnchorReached(
                                          next_preview,
                                          plan_start_yaw,
                                          true,
-                                         "Receding");
+                                         "Receding",
+                                         true,
+                                         &anchor_cell_unavailable);
+    if (!published && anchor_cell_unavailable)
+    {
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Preview] Promoted anchor [%.2f, %.2f, %.2f] no longer observes its clear point "
+                    "[%.2f, %.2f, %.2f]; dropping preview state so the next cycle plans from the "
+                    "braking segment",
+                    promoted_anchor.x(), promoted_anchor.y(), promoted_anchor.z(),
+                    promoted_anchor_progress.predicted_clear_point.x(),
+                    promoted_anchor_progress.predicted_clear_point.y(),
+                    promoted_anchor_progress.predicted_clear_point.z());
+        clearSecondaryFovPlanVis(layer);
+        clearNodeExecutionState(leaf);
+        return true;
+    }
     if (!published)
     {
         RCLCPP_WARN(node_handle_->get_logger(),
@@ -5181,13 +5490,358 @@ bool FFAPlannerNode::handleRecedingPreviewAnchorReached(
 traj_optimizer::BoundaryState FFAPlannerNode::makeOptimizerStartBoundaryState(
     const openvdb::Vec3d &start_pos) const
 {
-    const LookaheadState la = getLookaheadState();
-    if (la.valid)
+    // The lookahead this plan was searched from, not the live cache: the
+    // cache has moved on by the search time, so its velocity would belong to
+    // a point 0.1-0.25 m further along.
+    const LookaheadState &la = plan_start_lookahead_;
+    if (!la.valid)
     {
-        return makeBoundaryState(start_pos, la.vel, la.acc);
+        return makeBoundaryState(start_pos);
     }
+    traj_optimizer::BoundaryState state = makeBoundaryState(start_pos, la.vel, la.acc);
+    // Continuation (diagnostic): the executing trajectory just after the
+    // lookahead. Only when the plan starts at the lookahead (paths start at
+    // its voxel centre, so allow one voxel).
+    const Eigen::Vector3d start(start_pos.x(), start_pos.y(), start_pos.z());
+    if (la.at_end || (start - la.pos).norm() > voxel_size_ || continuation_horizon_ <= 0.0 ||
+        continuation_dt_ <= 0.0)
+    {
+        return state;
+    }
+    for (double dt = continuation_dt_; dt <= continuation_horizon_ + 1.0e-9; dt += continuation_dt_)
+    {
+        Eigen::Vector3d pos, vel, acc;
+        double yaw = 0.0;
+        bool at_end = false;
+        uint64_t traj_id = 0;
+        if (!sampleLastPublishedTrajectory(la.t_eval + dt, pos, vel, acc, yaw, at_end, traj_id) ||
+            traj_id != la.traj_id)
+        {
+            break;
+        }
+        state.continuation.push_back(pos);
+        if (at_end)
+        {
+            break;
+        }
+    }
+    return state;
+}
 
-    return makeBoundaryState(start_pos);
+bool FFAPlannerNode::makeInheritedCorridor(const openvdb::Vec3d &anchor,
+                                           traj_optimizer::InheritedCorridor &out,
+                                           std::string &reason) const
+{
+    const LookaheadState &la = plan_start_lookahead_;
+    const PublishedCorridor &pc = published_corridor_;
+    if (!la.valid)
+    {
+        reason = "no lookahead";
+        return false;
+    }
+    if (pc.traj_id == 0 || pc.traj_id != la.traj_id)
+    {
+        reason = "the executing trajectory has no optimizer corridor";
+        return false;
+    }
+    if (la.at_end)
+    {
+        reason = "the lookahead is at the end of the executing trajectory";
+        return false;
+    }
+    const double total = pc.traj.getTotalDuration();
+    const Eigen::Vector3d end = pc.traj.getPos(total);
+    const Eigen::Vector3d anchor_pos(anchor.x(), anchor.y(), anchor.z());
+    if ((end - anchor_pos).norm() > voxel_size_)
+    {
+        std::ostringstream o;
+        o << std::fixed << std::setprecision(2) << "the executing trajectory stops at [" << end.x() << ", " << end.y()
+          << ", " << end.z() << "], not at the anchor";
+        reason = o.str();
+        return false;
+    }
+    // The piece holding the lookahead time, then every polytope after it.
+    const double t = std::clamp(la.t_eval, 0.0, total);
+    const Eigen::VectorXd durs = pc.traj.getDurations();
+    int k = 0;
+    double t_piece = 0.0;
+    while (k + 1 < durs.size() && t_piece + durs(k) <= t)
+    {
+        t_piece += durs(k);
+        ++k;
+    }
+    // New pieces along the remainder: the rest of piece k, then the pieces
+    // after it, each with its polytope, duration and end knot.
+    struct Piece
+    {
+        int poly;
+        double duration;
+        Eigen::Vector3d knot;
+    };
+    std::vector<Piece> pieces;
+    double t_end = t_piece;
+    for (int i = k; i < durs.size(); ++i)
+    {
+        t_end += durs(i);
+        const int poly = pc.piece_poly[i];
+        if (poly < 0 || poly >= static_cast<int>(pc.polytopes.size()))
+        {
+            reason = "corrupt piece-to-polytope map";
+            return false;
+        }
+        pieces.push_back({poly, i == k ? t_end - t : durs(i), pc.traj.getPos(std::min(t_end, total))});
+    }
+    // MINCO is ill-conditioned for very short pieces (see GCOPTER's
+    // setInitial), so a short first piece joins the next one when the start
+    // also lies in that piece's polytope.
+    constexpr double kMinFirstPiece = 0.1;
+    const Eigen::Vector3d start_pos = pc.traj.getPos(t);
+    if (pieces.size() >= 2 && pieces[0].duration < kMinFirstPiece &&
+        (pieces[0].poly == pieces[1].poly ||
+         scope_diag::corridorExcess({pc.polytopes[pieces[1].poly]}, start_pos) <=
+             traj_optimizer::TrajOptimizer::kContainmentTol))
+    {
+        pieces[1].duration += pieces[0].duration;
+        pieces.erase(pieces.begin());
+    }
+    out.polytopes.clear();
+    out.types.clear();
+    std::vector<int> counts;
+    int last = -1;
+    for (const Piece &p : pieces)
+    {
+        if (p.poly != last)
+        {
+            out.polytopes.push_back(pc.polytopes[p.poly]);
+            out.types.push_back(p.poly < static_cast<int>(pc.cell_types.size()) ? pc.cell_types[p.poly] : -1);
+            counts.push_back(0);
+            last = p.poly;
+        }
+        ++counts.back();
+    }
+    out.pieces = Eigen::Map<const Eigen::VectorXi>(counts.data(), static_cast<Eigen::Index>(counts.size()));
+    out.knots.resize(3, static_cast<Eigen::Index>(pieces.size()));
+    out.times.resize(static_cast<Eigen::Index>(pieces.size()));
+    for (size_t i = 0; i < pieces.size(); ++i)
+    {
+        out.knots.col(static_cast<Eigen::Index>(i)) = pieces[i].knot;
+        out.times(static_cast<Eigen::Index>(i)) = pieces[i].duration;
+    }
+    // Start exactly on the executing plan (the cache interpolates samples).
+    out.start.pos = pc.traj.getPos(t);
+    out.start.vel = pc.traj.getVel(t);
+    out.start.acc = pc.traj.getAcc(t);
+    out.end = end;
+    out.tau_end = total;
+    out.built = pc.built;
+    out.note = "receding remainder to the anchor";
+
+    // Diagnostics: how far the remainder leaves its own polytopes, and the
+    // continuation for [TrajOpt][Bad] reports.
+    out.witness_excess = 0.0;
+    double t_seg_end = t_piece;
+    for (int i = k; i < durs.size(); ++i)
+    {
+        const double t0 = std::max(t, t_seg_end);
+        t_seg_end += durs(i);
+        const int poly = pc.piece_poly[i];
+        if (poly < 0 || poly >= static_cast<int>(pc.polytopes.size()))
+        {
+            continue;
+        }
+        const std::vector<Eigen::MatrixX4d> own{pc.polytopes[poly]};
+        for (double ts = t0; ts <= t_seg_end + 1.0e-9; ts += 0.01)
+        {
+            out.witness_excess =
+                std::max(out.witness_excess, scope_diag::corridorExcess(own, pc.traj.getPos(std::min(ts, total))));
+        }
+    }
+    out.start.continuation.clear();
+    for (double dt = continuation_dt_; continuation_dt_ > 0.0 && dt <= continuation_horizon_ + 1.0e-9;
+         dt += continuation_dt_)
+    {
+        out.start.continuation.push_back(pc.traj.getPos(std::min(t + dt, total)));
+        if (t + dt >= total)
+        {
+            break;
+        }
+    }
+    return !out.polytopes.empty();
+}
+
+bool FFAPlannerNode::makeBrakingCorridor(traj_optimizer::InheritedCorridor &out, std::string &reason) const
+{
+    reason.clear();
+    const LookaheadState &la = plan_start_lookahead_;
+    if (!traj_optimizer_ || !la.valid || la.at_end)
+    {
+        return false;  // nothing in flight
+    }
+    const PublishedCorridor &pc = published_corridor_;
+    if (pc.traj_id == 0 || pc.traj_id != la.traj_id)
+    {
+        reason = "the executing trajectory has no optimizer corridor";
+        return false;
+    }
+    if (!traj_optimizer_->makeBrakingHead(pc.traj, pc.polytopes, pc.piece_poly, pc.cell_types, la.t_eval, out,
+                                          reason))
+    {
+        return false;
+    }
+    out.built = pc.built;
+    const double total = pc.traj.getTotalDuration();
+    const double t = std::clamp(la.t_eval, 0.0, total);
+    out.start.continuation.clear();
+    for (double dt = continuation_dt_; continuation_dt_ > 0.0 && dt <= continuation_horizon_ + 1.0e-9;
+         dt += continuation_dt_)
+    {
+        out.start.continuation.push_back(pc.traj.getPos(std::min(t + dt, total)));
+        if (t + dt >= total)
+        {
+            break;
+        }
+    }
+    return true;
+}
+
+bool FFAPlannerNode::fillCommittedSegment(traj_optimizer::InheritedCorridor &&witness, const char *kind,
+                                          CommittedSegment &out, std::string &reason) const
+{
+    out = CommittedSegment{};
+    if (!traj_optimizer_ || witness.polytopes.empty())
+    {
+        reason = "no polytopes";
+        return false;
+    }
+    if (!traj_optimizer_->checkInheritedCorridor(witness, reason))
+    {
+        return false;
+    }
+    const PublishedCorridor &pc = published_corridor_;
+    const double total = pc.traj.getTotalDuration();
+    const double t0 = std::clamp(plan_start_lookahead_.t_eval, 0.0, total);
+    const double t1 = std::clamp(witness.tau_end, t0, total);
+    constexpr double kPrefixDt = 0.05;
+    for (double t = t0; t < t1; t += kPrefixDt)
+    {
+        const Eigen::Vector3d p = pc.traj.getPos(t);
+        out.prefix.emplace_back(p.x(), p.y(), p.z());
+    }
+    out.prefix.emplace_back(witness.end.x(), witness.end.y(), witness.end.z());
+    out.end = witness.end;
+    out.kind = kind;
+    out.witness = std::move(witness);
+    out.valid = true;
+    return true;
+}
+
+void FFAPlannerNode::refreshCommittedSegment()
+{
+    committed_ = CommittedSegment{};
+    traj_optimizer::InheritedCorridor witness;
+    std::string reason;
+    if (makeBrakingCorridor(witness, reason))
+    {
+        if (!fillCommittedSegment(std::move(witness), "brake", committed_, reason))
+        {
+            RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
+                                 "[Committed] braking segment unusable, replans start at the lookahead: %s",
+                                 reason.c_str());
+        }
+    }
+    else if (!reason.empty())
+    {
+        RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
+                             "[Committed] no braking segment, replans start at the lookahead: %s", reason.c_str());
+    }
+    std::lock_guard<std::mutex> lock(committed_end_mtx_);
+    committed_end_valid_ = committed_.valid;
+    committed_end_ = committed_.end;
+    committed_end_traj_id_ = plan_start_lookahead_.traj_id;
+}
+
+bool FFAPlannerNode::getPlanStartWithCommitment(Eigen::Vector3d &pos, double &yaw)
+{
+    if (!getPlanStartState(pos, yaw, &plan_start_lookahead_))
+    {
+        return false;
+    }
+    refreshCommittedSegment();
+    if (committed_.valid)
+    {
+        pos = committed_.end;
+    }
+    return true;
+}
+
+bool FFAPlannerNode::startsAtCommittedEnd(const openvdb::Vec3d &p) const
+{
+    return committed_.valid &&
+           (Eigen::Vector3d(p.x(), p.y(), p.z()) - committed_.end).norm() <= voxel_size_;
+}
+
+std::vector<openvdb::Vec3d> FFAPlannerNode::withCommittedPrefix(const std::vector<openvdb::Vec3d> &path,
+                                                                size_t *split_index) const
+{
+    if (path.empty() || !startsAtCommittedEnd(path.front()))
+    {
+        return path;
+    }
+    std::vector<openvdb::Vec3d> out = committed_.prefix;
+    const Eigen::Vector3d f(path.front().x(), path.front().y(), path.front().z());
+    const size_t skip = (f - committed_.end).norm() < 1.0e-6 ? 1 : 0;
+    out.insert(out.end(), path.begin() + static_cast<std::ptrdiff_t>(skip), path.end());
+    if (split_index != nullptr)
+    {
+        *split_index += out.size() - path.size();
+    }
+    return out;
+}
+
+namespace
+{
+// `path` starting exactly at `p` (its first point is usually p's voxel centre).
+std::vector<openvdb::Vec3d> withExactFront(const std::vector<openvdb::Vec3d> &path, const Eigen::Vector3d &p)
+{
+    const openvdb::Vec3d q(p.x(), p.y(), p.z());
+    std::vector<openvdb::Vec3d> out;
+    out.reserve(path.size() + 1);
+    out.push_back(q);
+    for (size_t i = 0; i < path.size(); ++i)
+    {
+        if (i == 0 && (path[i] - q).length() < 1.0e-6)
+        {
+            continue;
+        }
+        out.push_back(path[i]);
+    }
+    return out;
+}
+}  // namespace
+
+bool FFAPlannerNode::rootGoalClearedInFlight(const SubgoalNode &leaf, const Eigen::Vector3d &plan_start_pos)
+{
+    const double now_s = node_handle_->now().seconds();
+    if (now_s - last_goal_clear_check_s_ < goal_clear_check_period_)
+    {
+        return false;
+    }
+    last_goal_clear_check_s_ = now_s;
+    const std::vector<openvdb::Vec3d> path = localGuidancePath(leaf);
+    if (path.empty())
+    {
+        return false;
+    }
+    const SafeEdgeHitResult hit = findFirstSafeEdgeHit(path);
+    if (hit.safe_edge_reached || hit.path_blocked)
+    {
+        return false;
+    }
+    const auto grid_tf = map_manager_->get_grid_transform();
+    const openvdb::Coord start_ijk = openvdb::Coord::round(
+        grid_tf->worldToIndex(openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z())));
+    const openvdb::Coord goal_ijk = openvdb::Coord::round(grid_tf->worldToIndex(path.back()));
+    return connect_astar_.search(start_ijk, goal_ijk) == Astar::PATH_FOUND;
 }
 
 FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
@@ -5204,13 +5858,34 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
         return result;
     }
 
-    traj_optimizer::BoundaryState start_state = makeOptimizerStartBoundaryState(waypoints.front());
-    traj_optimizer::BoundaryState goal_state = makeBoundaryState(waypoints.back());
-
+    const traj_optimizer::BoundaryState goal_state = makeBoundaryState(waypoints.back());
     traj_optimizer::OptimizedPlan plan;
     traj_optimizer::DebugInfo debug_info;
-    if (!traj_optimizer_->optimizePath(waypoints, start_state, goal_state,
-                                       start_yaw, final_yaw, plan, &debug_info))
+    bool ok = false;
+    if (startsAtCommittedEnd(waypoints.front()))
+    {
+        // The path starts at the committed end: committed segment + path.
+        const std::vector<openvdb::Vec3d> path = withExactFront(waypoints, committed_.end);
+        ok = traj_optimizer_->optimizePath(path, makeOptimizerStartBoundaryState(path.front()), goal_state,
+                                           start_yaw, final_yaw, plan, &debug_info, &committed_.witness);
+        if (!ok)
+        {
+            // Without the committed polytopes, through the committed curve.
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[Committed] path optimization with the %s segment failed (%s); retrying through it "
+                        "without its polytopes (no feasibility guarantee)",
+                        committed_.kind.c_str(),
+                        debug_info.witness_rejected ? debug_info.witness_reason.c_str() : "optimizer");
+        }
+    }
+    if (!ok)
+    {
+        const std::vector<openvdb::Vec3d> path = withCommittedPrefix(waypoints);
+        debug_info = traj_optimizer::DebugInfo{};
+        ok = traj_optimizer_->optimizePath(path, makeOptimizerStartBoundaryState(path.front()), goal_state,
+                                           start_yaw, final_yaw, plan, &debug_info, nullptr);
+    }
+    if (!ok)
     {
         clearOptimizedTrajectoryVis();
         if (!debug_info.corridor_hpolys.empty() || !debug_info.inflated_points.empty())
@@ -5321,7 +5996,8 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedVisibilityStitc
     const std::vector<openvdb::Vec3d> &path_out,
     double start_yaw,
     double observation_yaw,
-    double final_yaw)
+    double final_yaw,
+    const traj_optimizer::InheritedCorridor *inherited)
 {
     PublishResult result;
     if (disable_traj_opt_ || !traj_optimizer_ || !visibility_cell.valid ||
@@ -5351,7 +6027,8 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedVisibilityStitc
                                                        final_yaw,
                                                        observation_hint,
                                                        stitched_plan,
-                                                       &stitched_debug_info))
+                                                       &stitched_debug_info,
+                                                       inherited))
     {
         publishSfcDebugVis(stitched_debug_info);
         publishOptimizedTrajectoryVis(stitched_plan.position_traj, &stitched_debug_info);
@@ -5382,7 +6059,8 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
     const PreviewSegmentPlan &preview_plan,
     double start_yaw,
     bool allow_optimization,
-    PreviewTrajectoryExecutionResult &result)
+    PreviewTrajectoryExecutionResult &result,
+    bool inherit_corridor)
 {
     result = PreviewTrajectoryExecutionResult();
     result.active_preview_anchor = observation_viewpoint;
@@ -5498,40 +6176,112 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
         const openvdb::Vec3d vis_center(visibility_cell.center.x(),
                                         visibility_cell.center.y(),
                                         visibility_cell.center.z());
-        std::string vis_in_reason;
         std::string vis_out_reason;
-        if (buildCertifiedAccessPath(plan_start_world, vis_center,
-                                     visibility_in_raw, visibility_in_short,
-                                     nullptr, &vis_in_reason) &&
-            buildCertifiedAccessPath(vis_center, preview_plan.stop_point,
-                                     visibility_out_raw, visibility_out_short,
-                                     nullptr, &vis_out_reason) &&
-            visibility_in_short.size() >= 2 &&
-            visibility_out_short.size() >= 2)
+        if (!buildCertifiedAccessPath(vis_center, preview_plan.stop_point,
+                                      visibility_out_raw, visibility_out_short,
+                                      nullptr, &vis_out_reason) ||
+            visibility_out_short.size() < 2)
         {
-            const PublishResult vis_pub =
-                tryPublishOptimizedVisibilityStitchedTrajectory(
-                    visibility_in_short,
-                    visibility_cell,
-                    visibility_out_short,
-                    start_yaw,
-                    visibility_cell.certified_yaw,
-                    preview_plan.target_yaw);
-            have_visibility_opt = vis_pub.published;
-            if (have_visibility_opt)
-            {
-                result.used_visibility_optimization = true;
-                result.trajectory_stamp = vis_pub.trajectory_stamp;
-                result.anchor_time = vis_pub.anchor_time;
-            }
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[%.*s][VisCell] transition from V_anchor unavailable | out_reason=%s",
+                        static_cast<int>(log_prefix.size()), log_prefix.data(), vis_out_reason.c_str());
         }
         else
         {
-            RCLCPP_INFO(node_handle_->get_logger(),
-                        "[%.*s][VisCell] transition to/from V_anchor unavailable | in_reason=%s out_reason=%s",
-                        static_cast<int>(log_prefix.size()), log_prefix.data(),
-                        vis_in_reason.c_str(),
-                        vis_out_reason.c_str());
+            // The entry runs from the end of a committed segment: first a
+            // receding replan's remainder (to its anchor N), then the braking
+            // segment (to S); last, with no commitment, from the lookahead.
+            struct Attempt
+            {
+                const CommittedSegment *seg;
+                openvdb::Vec3d origin;
+            };
+            CommittedSegment remainder;
+            std::vector<Attempt> attempts;
+            if (inherit_corridor)
+            {
+                traj_optimizer::InheritedCorridor witness;
+                std::string reason;
+                if (makeInheritedCorridor(observation_viewpoint, witness, reason) &&
+                    fillCommittedSegment(std::move(witness), "remainder", remainder, reason))
+                {
+                    attempts.push_back({&remainder, openvdb::Vec3d(remainder.end.x(), remainder.end.y(),
+                                                                   remainder.end.z())});
+                }
+                else
+                {
+                    RCLCPP_WARN(node_handle_->get_logger(), "[%.*s][Committed] no remainder segment: %s",
+                                static_cast<int>(log_prefix.size()), log_prefix.data(), reason.c_str());
+                }
+            }
+            if (committed_.valid)
+            {
+                attempts.push_back({&committed_, openvdb::Vec3d(committed_.end.x(), committed_.end.y(),
+                                                                committed_.end.z())});
+            }
+            const LookaheadState &la = plan_start_lookahead_;
+            attempts.push_back({nullptr, la.valid ? openvdb::Vec3d(la.pos.x(), la.pos.y(), la.pos.z())
+                                                  : plan_start_world});
+            for (const Attempt &attempt : attempts)
+            {
+                std::string vis_in_reason;
+                visibility_in_raw.clear();
+                visibility_in_short.clear();
+                if (!buildCertifiedAccessPath(attempt.origin, vis_center, visibility_in_raw, visibility_in_short,
+                                              nullptr, &vis_in_reason))
+                {
+                    RCLCPP_INFO(node_handle_->get_logger(),
+                                "[%.*s][VisCell] transition to V_anchor from the %s unavailable | in_reason=%s",
+                                static_cast<int>(log_prefix.size()), log_prefix.data(),
+                                attempt.seg ? attempt.seg->kind.c_str() : "lookahead", vis_in_reason.c_str());
+                    continue;
+                }
+                std::vector<openvdb::Vec3d> path_in =
+                    visibility_in_short.empty() ? visibility_in_raw : visibility_in_short;
+                if (attempt.seg != nullptr)
+                {
+                    path_in = withExactFront(path_in, attempt.seg->end);
+                }
+                if (path_in.size() < 2)
+                {
+                    if (path_in.empty() || (path_in.front() - vis_center).length() < 1.0e-3)
+                    {
+                        continue;
+                    }
+                    path_in.push_back(vis_center);
+                }
+                if (attempt.seg == nullptr && attempts.size() > 1)
+                {
+                    RCLCPP_WARN(node_handle_->get_logger(),
+                                "[%.*s][Committed] visibility-cell route without a committed segment "
+                                "(no feasibility guarantee)",
+                                static_cast<int>(log_prefix.size()), log_prefix.data());
+                }
+                const PublishResult vis_pub =
+                    tryPublishOptimizedVisibilityStitchedTrajectory(
+                        path_in,
+                        visibility_cell,
+                        visibility_out_short,
+                        start_yaw,
+                        visibility_cell.certified_yaw,
+                        preview_plan.target_yaw,
+                        attempt.seg ? &attempt.seg->witness : nullptr);
+                if (vis_pub.published)
+                {
+                    have_visibility_opt = true;
+                    result.used_visibility_optimization = true;
+                    result.trajectory_stamp = vis_pub.trajectory_stamp;
+                    result.anchor_time = vis_pub.anchor_time;
+                    break;
+                }
+                if (attempt.seg != nullptr)
+                {
+                    RCLCPP_WARN(node_handle_->get_logger(),
+                                "[%.*s][Committed] visibility-cell route with the %s segment failed",
+                                static_cast<int>(log_prefix.size()), log_prefix.data(),
+                                attempt.seg->kind.c_str());
+                }
+            }
         }
     }
     else
@@ -5540,6 +6290,17 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
                     "[%.*s][VisCell] failed to build V_anchor around viewpoint [%.2f, %.2f, %.2f]",
                     static_cast<int>(log_prefix.size()), log_prefix.data(),
                     observation_viewpoint.x(), observation_viewpoint.y(), observation_viewpoint.z());
+        diagnoseViewpointNotVisible(observation_viewpoint, visibility_target_world);
+        if (inherit_corridor)
+        {
+            // A promoted anchor that no longer observes its clear point has
+            // no observation to carry the trajectory through. Publish
+            // nothing: the executing trajectory stays valid, the caller drops
+            // the preview chain, and the next cycle plans for the current
+            // hitpoint from the braking segment.
+            result.anchor_cell_unavailable = true;
+            return false;
+        }
     }
 
     if (!have_visibility_opt)
@@ -5714,6 +6475,26 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
                 "[Local] Publishing optimized trajectory: %zu points, %.1f s, yaw %.2f -> %.2f",
                 traj.points.size(), total_duration,
                 cache_yaws.front(), cache_yaws.back());
+    if (plan_start_lookahead_.valid)
+    {
+        // The plan starts at the lookahead sampled when its search began; the
+        // tracker must not have reached that point yet.
+        const double latency = node_handle_->now().seconds() - plan_start_lookahead_.stamp_s;
+        const double margin = lookahead_buffer_time_s_ - latency;
+        if (margin < 0.0)
+        {
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[TrajOpt][Start] plan published %.0f ms after its lookahead sample, past the %.0f ms "
+                        "lookahead buffer: the tracker is already beyond the start",
+                        1.0e3 * latency, 1.0e3 * lookahead_buffer_time_s_);
+        }
+        else
+        {
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[TrajOpt][Start] latency %.0f ms, margin %.0f ms of %.0f ms",
+                        1.0e3 * latency, 1.0e3 * margin, 1.0e3 * lookahead_buffer_time_s_);
+        }
+    }
     const rclcpp::Time t_pub(traj.header.stamp);
     pub_trajectory_->publish(traj);
 
@@ -5725,6 +6506,16 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
                                                       std::move(cache_arclen),
                                                       std::move(cache_times),
                                                       effective_speed, t_pub);
+    if (!plan.corridor.empty() &&
+        plan.piece_poly.size() == static_cast<size_t>(plan.position_traj.getPieceNum()))
+    {
+        published_corridor_ = PublishedCorridor{traj_id,           plan.position_traj, plan.corridor,
+                                                plan.piece_poly,   plan.cell_types,    plan.corridor_snapshot};
+    }
+    else
+    {
+        published_corridor_ = PublishedCorridor{};
+    }
     result.published = true;
     result.traj_id = traj_id;
     result.trajectory_stamp = traj.header.stamp;
@@ -5736,12 +6527,12 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
 // Trajectory Interpolation & Publishing
 
 FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
-    const std::vector<openvdb::Vec3d> &waypoints,
+    const std::vector<openvdb::Vec3d> &waypoints_in,
     double start_yaw, double final_yaw,
     bool allow_optimization)
 {
     PublishResult result;
-    if (waypoints.size() < 2)
+    if (waypoints_in.size() < 2)
     {
         clearOptimizedTrajectoryVis();
         clearSfcDebugVis();
@@ -5750,12 +6541,14 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
     allow_optimization = allow_optimization && !disable_traj_opt_;
     if (allow_optimization)
     {
-        PublishResult opt_result = tryPublishOptimizedTrajectory(waypoints, start_yaw, final_yaw);
+        PublishResult opt_result = tryPublishOptimizedTrajectory(waypoints_in, start_yaw, final_yaw);
         if (opt_result.published)
         {
             return opt_result;
         }
     }
+    // A path from the committed end runs through the committed curve first.
+    const std::vector<openvdb::Vec3d> waypoints = withCommittedPrefix(waypoints_in);
     if (!allow_optimization)
     {
         clearOptimizedTrajectoryVis();
@@ -5930,7 +6723,7 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
 }
 
 FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishStitchedTrajectory(
-    const std::vector<openvdb::Vec3d> &waypoints,
+    const std::vector<openvdb::Vec3d> &waypoints_in,
     size_t split_index,
     double start_yaw,
     double split_yaw,
@@ -5938,6 +6731,9 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishStitchedTraje
     bool allow_optimization)
 {
     PublishResult result;
+    // The stitched routes have no committed polytopes: a path from the
+    // committed end runs through the committed curve first.
+    const std::vector<openvdb::Vec3d> waypoints = withCommittedPrefix(waypoints_in, &split_index);
     if (waypoints.size() < 2)
     {
         clearOptimizedTrajectoryVis();
@@ -6544,6 +7340,7 @@ void FFAPlannerNode::refreshLookaheadFromTracking(const rclcpp::Time &now,
     st.traj_id = cache_id;
     st.valid = true;
     st.at_end = la_at_end;
+    st.stamp_s = now.seconds();
 
     {
         std::unique_lock<std::shared_mutex> lk(lookahead_mtx_);

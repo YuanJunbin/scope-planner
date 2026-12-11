@@ -115,6 +115,18 @@ public:
     // check between anchors, plus the extra blocked voxels).
     void pathShorten(std::vector<openvdb::Vec3d> &sparse_path_out);
 
+    // Greedy shortening of the last path for the optimizer. A shortcut is
+    // taken only if its segment stays clear of every inflated voxel cube
+    // grown by the corridor builder's cube growth, which is the condition
+    // under which a convex corridor around the segment exists. Where no
+    // shortcut is possible the raw steps are kept; a step of a pinch-rule
+    // search already satisfies the condition.
+    void pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out);
+
+    // Growth (metres per face) the corridor builder applies to obstacle
+    // cubes. pathShortenStrict must use the same value.
+    void setCorridorCubeGrowth(double growth_m) { corridor_cube_growth_ = std::max(growth_m, 0.0); }
+
     visualization_msgs::msg::Marker getDebugTreeMarker(const std::string &frame_id,
                                                        int max_edges = 0) const;
 
@@ -144,6 +156,7 @@ protected:
     ProgressCallback progress_cb_;
     double progress_interval_s_ = 1.0;
     double clearance_soft_cost_mult_ = 1.0;
+    double corridor_cube_growth_ = 0.0;
 
 private:
     struct GridNode
