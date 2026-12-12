@@ -119,13 +119,8 @@
     observe_graze_penalty_vox: 5.0    # connect seed cost (voxels) for candidates whose ray grazes the occ shell
     observe_graze_skip_vox: 2         # ray voxels next to the target ignored by the grazing test
 
-    # Visibility-cell (anchor polytope) acceptance. shrink_m buys the executed
-    # knot a real position margin and moves validation samples off the
-    # FIRI-tight boundary; sim tracking error is small, so 0.05 here
-    # (real-robot configs inherit the 0.10 code default).
-    visibility_cell_shrink_m: 0.05
-    visibility_cell_max_carve: 8
-    # ROI must not clip the certified-visible band: the STANDARD pitch window
+    # Visibility polytope of the anchor viewpoint: the box of voxels tested
+    # around it. It must not clip the visible band: the STANDARD pitch window
     # allows |dz| up to ~0.94 m at d_h=2.5 m, and the range annulus spans
     # 1.27-3.23 m from the target.
     visibility_cell_roi_xy: 2.0
@@ -169,7 +164,6 @@
     traj_opt.brake_min_speed: 0.05
     traj_opt.stitched_seam_pos_weight: 1.0e+4
     traj_opt.stitched_seam_yaw_weight: 1.0e+4
-    traj_opt.visibility_overlap_min_radius: 0.05
     traj_opt.visibility_min_pieces: 2
 
     traj_opt.max_vel: 1.0

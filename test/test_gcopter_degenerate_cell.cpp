@@ -40,7 +40,7 @@ int main()
 {
     // in -> connector -> visibility -> same connector -> out, as built by
     // optimizeThroughVisibilityCell when both overlap checks fail: both
-    // connectors come from buildConnectorCell(visibility_cell.center).
+    // connectors are the one motion polytope around the witness viewpoint.
     const Eigen::MatrixX4d C = box({1.5, -0.6, -0.4}, {2.3, 0.6, 0.8});
     gcopter::GCOPTER_PolytopeSFC::PolyhedraH corridor = {
         box({0.0, -0.5, -0.5}, {2.0, 0.5, 0.5}),   // in

@@ -14,46 +14,39 @@
 #include <functional>
 #include <memory>
 
+// Builds the visibility polytope of an observation witness q1 = (v1, psi1):
+// the corridor element in which the trajectory observes the target.
+//
+// A voxel is visible when it is certified and its centre observes the target
+// under psi1, the yaw commanded at the observation knot. The polytope is
+// grown around v1 inside the visible voxels (visibility_polytope::build), so
+// every voxel it meets is visible and v1 is an interior point. Nothing is
+// claimed for positions between voxel centres; whether the observation
+// worked is checked online by the hit point advancing.
 class VisibilityCellBuilder
 {
 public:
-    using ClearableFn = std::function<bool(const openvdb::Vec3d &,
-                                           const openvdb::Vec3d &,
-                                           FovClearProfileKind)>;
-    // Fixed-yaw variant: (anchor, target, profile, psi_body). When provided,
-    // the continuous acceptance samples are validated under the yaw that
-    // will actually be commanded at the observation knot instead of the
-    // per-sample target-facing yaw. Cluster growth keeps ClearableFn.
-    using ClearableYawFn = std::function<bool(const openvdb::Vec3d &,
-                                              const openvdb::Vec3d &,
-                                              FovClearProfileKind,
-                                              double)>;
+    // (body position, target, profile, body yaw) -> observes the target.
+    using ObservesFn = std::function<bool(const openvdb::Vec3d &,
+                                          const openvdb::Vec3d &,
+                                          FovClearProfileKind,
+                                          double)>;
 
     struct Config
     {
-        double roi_xy = 0.0;
+        double roi_xy = 0.0;          // half-extent of the tested box around v1 [m]
         double roi_z = 0.0;
-        int erode_iters = 0;
-        double min_radius = 0.0;
         double voxel_size = 0.0;
         double body_sensor_yaw = 0.0;
-        // Metric shrink applied to every FIRI face before validation; buys
-        // the executed knot a real position margin and moves the validation
-        // samples off the zero-slack boundary. 0 = legacy behavior.
-        double shrink_m = 0.0;
-        // Carve-repair budget: a failing vertex is cut off by a half-space
-        // (monotone, sub-ms) instead of rejecting the whole cell; abort to
-        // the seam fallback once exhausted. 0 = legacy all-or-nothing.
-        int max_carve_iters = 0;
+        double cube_growth = 0.0;     // growth of obstacle cubes, as in the motion corridor [m]
     };
 
     VisibilityCellBuilder(std::shared_ptr<VDBMap> map_manager,
                           Config config,
-                          ClearableFn clearable_fn,
+                          ObservesFn observes_fn,
                           rclcpp::Logger logger);
 
-    void setFixedYawValidator(ClearableYawFn fn) { clearable_yaw_fn_ = std::move(fn); }
-
+    // False when v1 itself is no longer visible: the search result is stale.
     bool build(const openvdb::Vec3d &witness_viewpoint,
                const openvdb::Vec3d &target_world,
                traj_optimizer::VisibilityCell &cell_out) const;
@@ -61,7 +54,6 @@ public:
 private:
     std::shared_ptr<VDBMap> map_manager_;
     Config config_;
-    ClearableFn clearable_fn_;
-    ClearableYawFn clearable_yaw_fn_;
+    ObservesFn observes_fn_;
     rclcpp::Logger logger_;
 };

@@ -22,8 +22,9 @@
 // therefore excludes a whole cube, and the result satisfies
 // O ∩ int(P) = ∅ for the cubes themselves, not for samples on them.
 //
-// The minimum-norm problem is 3-D with 2 + 8 constraints per cube. It is
-// solved by SDMN, the Seidel-style recursion of the paper's Algorithm 2.
+// The minimum-norm problem is 3-D with (seed vertices) + 8 constraints per
+// cube. It is solved by SDMN, the Seidel-style recursion of the paper's
+// Algorithm 2.
 // The rest of the iteration (greedy halfspace selection, MVIE) follows
 // firi::firi(), and MVIE is shared with it.
 
@@ -127,24 +128,30 @@ inline bool sdmn(const Eigen::MatrixXd &E, const Eigen::VectorXd &f, Eigen::Vect
     return true;
 }
 
-// FIRI around segment [a, b] with obstacles = axis-aligned cubes of
-// half-width `half` centred at the columns of `centers`, inside the
-// region bd (rows [n, d], n.x + d <= 0 inside). Output hPoly uses the same
-// H-form. Returns false if a cube cannot be separated from the seed.
+// FIRI around the convex hull of the seed vertices (columns of `seeds`) with
+// obstacles = axis-aligned cubes of half-width `half` centred at the columns
+// of `centers`, inside the region bd (rows [n, d], n.x + d <= 0 inside).
+// Output hPoly uses the same H-form and contains every seed vertex. Returns
+// false if a cube cannot be separated from the seed hull.
 inline bool firiBoxes(const Eigen::MatrixX4d &bd,
                       const Eigen::Matrix3Xd &centers,
                       const double half,
-                      const Eigen::Vector3d &a,
-                      const Eigen::Vector3d &b,
+                      const Eigen::Matrix3Xd &seeds,
                       Eigen::MatrixX4d &hPoly,
                       const int iterations = 4,
                       const double epsilon = 1.0e-6)
 {
-    const Eigen::Vector4d ah(a(0), a(1), a(2), 1.0);
-    const Eigen::Vector4d bh(b(0), b(1), b(2), 1.0);
-    if ((bd * ah).maxCoeff() > 0.0 || (bd * bh).maxCoeff() > 0.0)
+    const int S = static_cast<int>(seeds.cols());
+    if (S == 0)
     {
         return false;
+    }
+    for (int s = 0; s < S; ++s)
+    {
+        if ((bd.leftCols<3>() * seeds.col(s) + bd.rightCols<1>()).maxCoeff() > 0.0)
+        {
+            return false;
+        }
     }
     static const std::array<Eigen::Vector3d, 8> kCorner = {
         Eigen::Vector3d(-1, -1, -1), Eigen::Vector3d(-1, -1, 1), Eigen::Vector3d(-1, 1, -1),
@@ -153,12 +160,12 @@ inline bool firiBoxes(const Eigen::MatrixX4d &bd,
     const int M = static_cast<int>(bd.rows());
     const int N = static_cast<int>(centers.cols());
     Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
-    Eigen::Vector3d p = 0.5 * (a + b);
+    Eigen::Vector3d p = seeds.rowwise().mean();
     Eigen::Vector3d r = Eigen::Vector3d::Ones();
     Eigen::MatrixX4d forwardH(M + N, 4);
     Eigen::Matrix3Xd fwdVerts(3, 8 * N);
-    Eigen::MatrixXd E(10, 3);
-    Eigen::VectorXd f(10);
+    Eigen::MatrixXd E(S + 8, 3);
+    Eigen::VectorXd f(S + 8);
     Eigen::VectorXd sol;
     int nH = 0;
     for (int loop = 0; loop < iterations; ++loop)
@@ -167,18 +174,17 @@ inline bool firiBoxes(const Eigen::MatrixX4d &bd,
         const Eigen::Matrix3d backward = R * r.asDiagonal();
         const Eigen::MatrixX3d forwardB = bd.leftCols<3>() * backward;
         const Eigen::VectorXd forwardD = bd.rightCols<1>() + bd.leftCols<3>() * p;
-        const Eigen::Vector3d fwd_a = forward * (a - p);
-        const Eigen::Vector3d fwd_b = forward * (b - p);
         const Eigen::VectorXd distDs = forwardD.cwiseAbs().cwiseQuotient(forwardB.rowwise().norm());
 
         // Restrictive halfspace per cube: n.x + d <= 0 with |n| = 1 and
         // d = -|a_i| in the transformed space.
         Eigen::MatrixX4d tangents(N, 4);
         Eigen::VectorXd distRs(N);
-        E.row(0) = fwd_a.transpose();
-        E.row(1) = fwd_b.transpose();
-        f(0) = 1.0;
-        f(1) = 1.0;
+        for (int s = 0; s < S; ++s)
+        {
+            E.row(s) = (forward * (seeds.col(s) - p)).transpose();
+        }
+        f.head(S).setConstant(1.0);
         f.tail<8>().setConstant(-1.0);
         for (int i = 0; i < N; ++i)
         {
@@ -186,7 +192,7 @@ inline bool firiBoxes(const Eigen::MatrixX4d &bd,
             {
                 const Eigen::Vector3d u = forward * (centers.col(i) + half * kCorner[j] - p);
                 fwdVerts.col(8 * i + j) = u;
-                E.row(2 + j) = -u.transpose();
+                E.row(S + j) = -u.transpose();
             }
             if (!sdmn(E, f, sol) || sol.squaredNorm() <= 0.0)
             {
@@ -278,6 +284,22 @@ inline bool firiBoxes(const Eigen::MatrixX4d &bd,
         maxVolInsEllipsoid(hPoly, R, p, r);
     }
     return true;
+}
+
+// FIRI around segment [a, b].
+inline bool firiBoxes(const Eigen::MatrixX4d &bd,
+                      const Eigen::Matrix3Xd &centers,
+                      const double half,
+                      const Eigen::Vector3d &a,
+                      const Eigen::Vector3d &b,
+                      Eigen::MatrixX4d &hPoly,
+                      const int iterations = 4,
+                      const double epsilon = 1.0e-6)
+{
+    Eigen::Matrix3Xd seeds(3, 2);
+    seeds.col(0) = a;
+    seeds.col(1) = b;
+    return firiBoxes(bd, centers, half, seeds, hPoly, iterations, epsilon);
 }
 
 }  // namespace firi

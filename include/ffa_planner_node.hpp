@@ -408,7 +408,7 @@ private:
         double t_eval = 0.0;   // seconds from t_published used for sampling
         uint64_t traj_id = 0;  // source cache id; 0 means invalid
         bool valid = false;
-        bool at_end = false;   // clamped to trajectory end
+        bool at_end = false;   // at the trajectory end, or less than one published sample before it
         double stamp_s = 0.0;  // node-clock time of the sample (s)
     };
 
@@ -550,11 +550,6 @@ private:
     double tight_additional_height_z_ = 0.0;
     double visibility_cell_roi_xy_ = 1.5;
     double visibility_cell_roi_z_ = 0.8;
-    int visibility_cell_erode_iters_ = 1;
-    double visibility_cell_min_radius_ = 0.1;
-    double visibility_cell_shrink_m_ = 0.1;
-    int visibility_cell_max_carve_ = 3;
-    bool visibility_cell_fixed_yaw_ = true;
     double fov_theta_h_ = -1.0;
 
     // Observe-phase failsafe params (arrived at observe VP, u not resolved)
@@ -648,6 +643,9 @@ private:
     // Mark the cached trajectory invalid. Call on new-goal / IDLE transitions
     // where the controller is no longer expected to follow the last plan.
     void invalidateLastPublishedTrajectory();
+
+    // Time between the samples of a published trajectory.
+    double publishSampleDt() const;
 
     // Sample the cached trajectory at a wall-clock offset (seconds since
     // t_published). Returns false when the cache is invalid. Clamps to the
@@ -745,7 +743,11 @@ private:
         double start_yaw,
         double split_yaw,
         double final_yaw);
+    // Through the visibility polytope of the viewpoint where path_in ends
+    // and path_out starts. path_in may be empty when start_point is that
+    // viewpoint.
     PublishResult tryPublishOptimizedVisibilityStitchedTrajectory(
+        const openvdb::Vec3d &start_point,
         const std::vector<openvdb::Vec3d> &path_in,
         const traj_optimizer::VisibilityCell &visibility_cell,
         const std::vector<openvdb::Vec3d> &path_out,

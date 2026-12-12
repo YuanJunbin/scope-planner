@@ -2307,7 +2307,6 @@ bool TrajOptimizer::loadParameters()
     param_set("traj_opt.init_time_margin", 1.2, init_time_margin_);
     param_set("traj_opt.stitched_seam_pos_weight", 1.0e4, stitched_seam_pos_weight_);
     param_set("traj_opt.stitched_seam_yaw_weight", 1.0e4, stitched_seam_yaw_weight_);
-    param_set("traj_opt.visibility_overlap_min_radius", 0.05, visibility_overlap_min_radius_);
     param_set("traj_opt.visibility_min_pieces", 2, visibility_min_pieces_);
 
     param_set("traj_opt.max_vel", 4.0, max_vel_);
@@ -2357,11 +2356,6 @@ bool TrajOptimizer::loadParameters()
     if (init_time_margin_ < 1.0)
     {
         RCLCPP_ERROR(log, "traj_optimizer parameter invalid: init_time_margin must be >= 1");
-        return false;
-    }
-    if (visibility_overlap_min_radius_ < 0.0)
-    {
-        RCLCPP_ERROR(log, "traj_optimizer parameter invalid: visibility_overlap_min_radius must be >= 0");
         return false;
     }
     if (visibility_min_pieces_ < 2)
@@ -2487,10 +2481,6 @@ bool TrajOptimizer::checkAdjacentOverlapThickness(const Eigen::MatrixX4d &a,
         return false;
     }
 
-    if (min_radius < 0.0)
-    {
-        min_radius = visibility_overlap_min_radius_;
-    }
     return radius_out >= min_radius;
 }
 
@@ -2532,7 +2522,8 @@ bool TrajOptimizer::buildMotionCorridor(const std::vector<Eigen::Vector3d> &path
 bool TrajOptimizer::buildConnectorCell(const Eigen::Vector3d &joint_world,
                                        const openvdb::CoordBBox &bbox,
                                        const std::vector<Eigen::Vector3d> &inflated_points,
-                                       CorridorCell &cell_out) const
+                                       CorridorCell &cell_out,
+                                       double seed_half) const
 {
     cell_out = CorridorCell{};
 
@@ -2595,9 +2586,22 @@ bool TrajOptimizer::buildConnectorCell(const Eigen::Vector3d &joint_world,
     }
 
     Eigen::MatrixX4d gap;
-    const bool gap_ok = box_half > 0.0
-                            ? firi::firiBoxes(bd, pc, box_half, joint_world, joint_world, gap, 1, 1.0e-6)
-                            : firi::firi(bd, pc, joint_world, joint_world, gap, 1, 1.0e-6);
+    bool gap_ok = false;
+    if (box_half > 0.0 && seed_half > 0.0)
+    {
+        Eigen::Matrix3Xd seeds(3, 8);
+        for (int j = 0; j < 8; ++j)
+        {
+            seeds.col(j) = joint_world + seed_half * Eigen::Vector3d((j & 1) ? 1.0 : -1.0, (j & 2) ? 1.0 : -1.0,
+                                                                     (j & 4) ? 1.0 : -1.0);
+        }
+        gap_ok = firi::firiBoxes(bd, pc, box_half, seeds, gap, 1, 1.0e-6);
+    }
+    else
+    {
+        gap_ok = box_half > 0.0 ? firi::firiBoxes(bd, pc, box_half, joint_world, joint_world, gap, 1, 1.0e-6)
+                                : firi::firi(bd, pc, joint_world, joint_world, gap, 1, 1.0e-6);
+    }
     if (!gap_ok)
     {
         return false;
@@ -2937,24 +2941,33 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         return false;
     }
 
+    // Both paths meet at the witness viewpoint, which the visibility
+    // polytope holds as an interior point. path_in may be empty: the corridor
+    // before the witness is then the inherited one alone, or nothing when the
+    // start is at the witness.
     const std::vector<Eigen::Vector3d> path_in = convertPath(path_in_world);
     const std::vector<Eigen::Vector3d> path_out = convertPath(path_out_world);
-    if (path_in.size() < 2 || path_out.size() < 2)
+    const bool has_in = path_in.size() >= 2;
+    if (path_out.size() < 2 || (path_out.front() - visibility_cell.witness).norm() > kContainmentTol ||
+        (has_in && (path_in.back() - visibility_cell.witness).norm() > kContainmentTol))
     {
         return false;
     }
 
-    std::vector<Eigen::Vector3d> full_path = path_in;
-    if (!path_out.empty())
+    std::vector<Eigen::Vector3d> full_path;
+    if (has_in)
     {
+        full_path = path_in;
         full_path.insert(full_path.end(), path_out.begin() + 1, path_out.end());
+    }
+    else
+    {
+        full_path = path_out;
     }
 
     // The box also covers an inherited corridor head, which follows the
     // executing plan rather than path_in.
     std::vector<Eigen::Vector3d> bbox_points = full_path;
-    // The connector cells grow from the visibility-cell seed.
-    bbox_points.push_back(visibility_cell.center);
     if (inherited != nullptr)
     {
         for (const Eigen::MatrixX4d &h : inherited->polytopes)
@@ -2980,12 +2993,7 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         diag_snap = scope_diag::snapshotInflated(*map_manager_, local_bbox);
         diag_snap->source = "viscell";
     }
-    // The connector cells inflate FIRI boxes centered on the visibility-cell
-    // seed, which may sit off the motion path; include it in the filter
-    // polyline so their obstacle points survive the pre-cull.
-    std::vector<Eigen::Vector3d> filter_path = full_path;
-    filter_path.push_back(visibility_cell.center);
-    inflated_points = filterPointsNearPath(filter_path, inflated_points, obstacleKeepRadius());
+    inflated_points = filterPointsNearPath(full_path, inflated_points, obstacleKeepRadius());
     const std::vector<Eigen::Vector3d> inflated_voxel_centers = inflated_points;
     const auto tf = map_manager_->get_grid_transform();
     const double voxel_size = tf->voxelSize()[0];
@@ -3014,17 +3022,18 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         return false;
     }
 
-    // Small (box-tier) cells compete with the zero-radius point-seam: any
-    // solid intersection beats it, so the comfort threshold scales down to a
-    // numerical floor instead of rejecting a buildable cell.
-    const double overlap_min =
-        (visibility_cell.chebyshev_radius < 2.0 * visibility_overlap_min_radius_)
-            ? std::min(visibility_overlap_min_radius_, 0.01)
-            : visibility_overlap_min_radius_;
+    // The trajectory stays inside its polytopes shrunk by the position
+    // margin, so the knot between two of them needs that much overlap. Both
+    // neighbours contain the witness, an interior point of the visibility
+    // polytope, so they overlap it; only a neighbour that is very thin at the
+    // witness overlaps it less than this. Then a motion polytope around the
+    // witness cube is put in between: it reaches further back along the
+    // neighbour than the visible set does.
+    const double overlap_min = position_margin_ + kMinOverlap;
 
-    // in_cells -> [entry connector] -> visibility cell -> [exit connector]
-    // -> out_cells. False if an overlap stays too thin after the connector
-    // attempt; corridor_seq is still filled for debugging.
+    // in_cells -> [connector] -> visibility polytope -> [connector] ->
+    // out_cells. False if an overlap stays too thin; corridor_seq is still
+    // filled for debugging.
     double entry_radius = -1.0;
     double exit_radius = -1.0;
     bool has_entry_connector = false;
@@ -3034,38 +3043,47 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         entry_radius = -1.0;
         exit_radius = -1.0;
         bool entry_ok =
+            in_cells.empty() ||
             checkAdjacentOverlapThickness(in_cells.back().hpoly, visibility_cell.hpoly, entry_radius, overlap_min);
         bool exit_ok =
             checkAdjacentOverlapThickness(visibility_cell.hpoly, out_cells.front().hpoly, exit_radius, overlap_min);
 
         std::optional<CorridorCell> entry_connector;
         std::optional<CorridorCell> exit_connector;
-
-        if (!entry_ok)
+        std::optional<CorridorCell> witness_cell;
+        if (!entry_ok || !exit_ok)
         {
             CorridorCell connector;
+            if (buildConnectorCell(visibility_cell.witness, local_bbox, inflated_points, connector,
+                                   visibility_cell.witness_half))
+            {
+                witness_cell = std::move(connector);
+            }
+        }
+
+        if (!entry_ok && witness_cell)
+        {
             double motion_gap_radius = -1.0;
             double vis_gap_radius = -1.0;
-            if (buildConnectorCell(visibility_cell.center, local_bbox, inflated_points, connector) &&
-                checkAdjacentOverlapThickness(in_cells.back().hpoly, connector.hpoly, motion_gap_radius, overlap_min) &&
-                checkAdjacentOverlapThickness(connector.hpoly, visibility_cell.hpoly, vis_gap_radius, overlap_min))
+            if (checkAdjacentOverlapThickness(in_cells.back().hpoly, witness_cell->hpoly, motion_gap_radius,
+                                              overlap_min) &&
+                checkAdjacentOverlapThickness(witness_cell->hpoly, visibility_cell.hpoly, vis_gap_radius, overlap_min))
             {
-                entry_connector = std::move(connector);
+                entry_connector = witness_cell;
                 entry_ok = true;
                 entry_radius = std::min(motion_gap_radius, vis_gap_radius);
             }
         }
 
-        if (!exit_ok)
+        if (!exit_ok && witness_cell)
         {
-            CorridorCell connector;
             double vis_gap_radius = -1.0;
             double motion_gap_radius = -1.0;
-            if (buildConnectorCell(visibility_cell.center, local_bbox, inflated_points, connector) &&
-                checkAdjacentOverlapThickness(visibility_cell.hpoly, connector.hpoly, vis_gap_radius, overlap_min) &&
-                checkAdjacentOverlapThickness(connector.hpoly, out_cells.front().hpoly, motion_gap_radius, overlap_min))
+            if (checkAdjacentOverlapThickness(visibility_cell.hpoly, witness_cell->hpoly, vis_gap_radius, overlap_min) &&
+                checkAdjacentOverlapThickness(witness_cell->hpoly, out_cells.front().hpoly, motion_gap_radius,
+                                              overlap_min))
             {
-                exit_connector = std::move(connector);
+                exit_connector = witness_cell;
                 exit_ok = true;
                 exit_radius = std::min(vis_gap_radius, motion_gap_radius);
             }
@@ -3116,8 +3134,19 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         std::string reason;
         std::vector<CorridorCell> fresh_cells;
         size_t fresh_before = 0;
-        if (!buildMotionCorridor(path_in, local_bbox, inflated_points, fresh_cells, true, &fresh_before) ||
-            fresh_cells.empty())
+        bool joined = false;
+        if (!has_in)
+        {
+            // The committed segment ends at the witness: its last polytope
+            // meets the visibility polytope there.
+            joined = checkCommittedJunction(*inherited, inherited->end, visibility_cell.hpoly, reason);
+            if (joined)
+            {
+                setJoinNext(join_diag, "the visibility polytope at the committed end", &visibility_cell.hpoly);
+            }
+        }
+        else if (!buildMotionCorridor(path_in, local_bbox, inflated_points, fresh_cells, true, &fresh_before) ||
+                 fresh_cells.empty())
         {
             reason = "no fresh corridor from the committed end";
         }
@@ -3126,22 +3155,29 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
             std::vector<Eigen::MatrixX4d> polys;
             for (const CorridorCell &c : fresh_cells) polys.push_back(c.hpoly);
             setJoinFresh(join_diag, polys, fresh_before);
-            if (checkCommittedJunction(*inherited, path_in.front(), fresh_cells.front().hpoly, reason))
+            joined = checkCommittedJunction(*inherited, path_in.front(), fresh_cells.front().hpoly, reason);
+            if (joined)
             {
-                for (const Eigen::MatrixX4d &h : inherited->polytopes)
-                {
-                    CorridorCell cell;
-                    cell.hpoly = h;
-                    in_cells.push_back(std::move(cell));
-                }
-                in_cells.insert(in_cells.end(), fresh_cells.begin(), fresh_cells.end());
                 setJoinNext(join_diag, "fresh 0/" + std::to_string(fresh_cells.size()) + " at the committed end",
                             &fresh_cells.front().hpoly);
-                assembled = assemble(in_cells, corridor_seq);
-                if (!assembled)
-                {
-                    reason = "fresh corridor from the committed end does not reach the visibility cell";
-                }
+            }
+        }
+        if (joined)
+        {
+            for (const Eigen::MatrixX4d &h : inherited->polytopes)
+            {
+                CorridorCell cell;
+                cell.hpoly = h;
+                in_cells.push_back(std::move(cell));
+            }
+            in_cells.insert(in_cells.end(), fresh_cells.begin(), fresh_cells.end());
+            assembled = assemble(in_cells, corridor_seq);
+            if (!assembled)
+            {
+                std::ostringstream o;
+                o << std::setprecision(3) << "the corridor to the witness overlaps the visibility polytope too thinly"
+                  << " (entry r=" << entry_radius << " exit r=" << exit_radius << " need " << overlap_min << " m)";
+                reason = o.str();
             }
         }
         if (!assembled)
@@ -3178,12 +3214,22 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
     }
     if (!assembled)
     {
-        if (!buildMotionCorridor(path_in, local_bbox, inflated_points, in_cells, true))
+        if (has_in)
         {
-            in_cells.clear();
+            if (!buildMotionCorridor(path_in, local_bbox, inflated_points, in_cells, true))
+            {
+                in_cells.clear();
+            }
+            if (in_cells.empty())
+            {
+                fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, CorridorSequence{});
+                return false;
+            }
         }
-        if (in_cells.empty())
+        else if (scope_diag::corridorExcess({visibility_cell.hpoly}, start.pos) > kContainmentTol)
         {
+            // No path to the witness, so the trajectory must start inside
+            // the visibility polytope.
             fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, CorridorSequence{});
             return false;
         }
@@ -3191,15 +3237,22 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
         {
             fillDebugInfo(debug_out, full_path, local_bbox, inflated_points, corridor_seq);
             RCLCPP_WARN(node_handle_->get_logger(),
-                        "[TrajOpt][Seq] visibility-cell overlap too thin after connector attempt | entry_r=%.3f exit_r=%.3f min=%.3f entry_conn=%d exit_conn=%d",
+                        "[TrajOpt][Seq] visibility-polytope overlap too thin after connector attempt | "
+                        "entry_r=%.4f exit_r=%.4f min=%.4f entry_conn=%d exit_conn=%d",
                         entry_radius,
                         exit_radius,
-                        visibility_overlap_min_radius_,
+                        overlap_min,
                         static_cast<int>(has_entry_connector),
                         static_cast<int>(has_exit_connector));
             return false;
         }
     }
+
+    RCLCPP_INFO(node_handle_->get_logger(),
+                "[TrajOpt][VisCell] overlap with the visibility polytope: entry r=%.4f exit r=%.4f (need %.4f) | "
+                "connector entry=%d exit=%d | %zu cell(s) before it",
+                entry_radius, exit_radius, overlap_min, static_cast<int>(has_entry_connector),
+                static_cast<int>(has_exit_connector), in_cells.size());
 
     ObservationHint resolved_hint = observation_hint;
     if (resolved_hint.cell_index < 0)
@@ -3448,8 +3501,6 @@ bool TrajOptimizer::checkCommittedJunction(const InheritedCorridor &inherited,
         reason = o.str();
         return false;
     }
-    // The junction overlap must have some interior for the knot's V-rep.
-    constexpr double kMinOverlap = 1.0e-3;
     double r = -1.0;
     if (!checkAdjacentOverlapThickness(inherited.polytopes.back(), fresh_first, r, kMinOverlap))
     {

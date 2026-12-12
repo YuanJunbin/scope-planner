@@ -51,13 +51,16 @@ struct CorridorSequence
     std::vector<CorridorCell> cells;
 };
 
+// The corridor element in which the trajectory observes `target`: a polytope
+// of visible voxels around the witness viewpoint (VisibilityCellBuilder). It
+// contains the cube of half-width witness_half around `witness`.
 struct VisibilityCell
 {
     Eigen::MatrixX4d hpoly;
-    Eigen::Vector3d center = Eigen::Vector3d::Zero();
+    Eigen::Vector3d witness = Eigen::Vector3d::Zero();
+    double witness_half = 0.0;
     Eigen::Vector3d target = Eigen::Vector3d::Zero();
-    double certified_yaw = 0.0;
-    double chebyshev_radius = 0.0;
+    double certified_yaw = 0.0;  // the yaw the voxels were tested under
     bool valid = false;
 };
 
@@ -365,6 +368,9 @@ public:
     // so a published trajectory lies inside its polytopes; knots sit exactly
     // in the overlaps. Only floating-point rounding is tolerated.
     static constexpr double kContainmentTol = 1.0e-6;
+    // Least inradius of the overlap of two consecutive polytopes: the knot
+    // between them needs a set with interior for its V-representation.
+    static constexpr double kMinOverlap = 1.0e-3;
 
     // Whether an inherited corridor head (committed segment) is still valid:
     // the start and end lie in its first and last polytopes, and no polytope
@@ -439,10 +445,13 @@ private:
                              bool do_shortcut = true,
                              size_t *before_shortcut = nullptr) const;
 
+    // Motion polytope around a joint. With seed_half > 0 it contains the
+    // cube of that half-width around the joint (solid-cube obstacles only).
     bool buildConnectorCell(const Eigen::Vector3d &joint_world,
                             const openvdb::CoordBBox &bbox,
                             const std::vector<Eigen::Vector3d> &inflated_points,
-                            CorridorCell &cell_out) const;
+                            CorridorCell &cell_out,
+                            double seed_half = 0.0) const;
 
     bool optimizeCorridorSequence(const std::vector<Eigen::Vector3d> &full_path_world,
                                   const openvdb::CoordBBox &bbox,
@@ -467,7 +476,7 @@ private:
     bool checkAdjacentOverlapThickness(const Eigen::MatrixX4d &a,
                                        const Eigen::MatrixX4d &b,
                                        double &radius_out,
-                                       double min_radius = -1.0) const;
+                                       double min_radius) const;
 
     Eigen::Matrix3d makeBoundaryPVA(const BoundaryState &state) const;
     Eigen::VectorXd makeMagnitudeBounds() const;
@@ -527,7 +536,6 @@ private:
     double init_time_margin_ = 1.2;
     double stitched_seam_pos_weight_ = 1.0e4;
     double stitched_seam_yaw_weight_ = 1.0e4;
-    double visibility_overlap_min_radius_ = 0.05;
     int visibility_min_pieces_ = 2;
 
     double max_vel_ = 4.0;
