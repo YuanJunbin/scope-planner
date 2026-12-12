@@ -341,16 +341,6 @@ public:
                          InheritedCorridor &out,
                          std::string &reason) const;
 
-    bool optimizeStitchedPath(const std::vector<openvdb::Vec3d> &path_world,
-                              size_t split_index,
-                              const BoundaryState &start_state,
-                              const BoundaryState &goal_state,
-                              double start_yaw,
-                              double split_yaw,
-                              double goal_yaw,
-                              OptimizedPlan &plan_out,
-                              DebugInfo *debug_out = nullptr) const;
-
     bool optimizeThroughVisibilityCell(const std::vector<openvdb::Vec3d> &path_in_world,
                                        const VisibilityCell &visibility_cell,
                                        const std::vector<openvdb::Vec3d> &path_out_world,
@@ -534,8 +524,6 @@ private:
     double init_alloc_speed_ratio_ = 0.5;
     double init_max_acc_ = 1.0;
     double init_time_margin_ = 1.2;
-    double stitched_seam_pos_weight_ = 1.0e4;
-    double stitched_seam_yaw_weight_ = 1.0e4;
     int visibility_min_pieces_ = 2;
 
     double max_vel_ = 4.0;

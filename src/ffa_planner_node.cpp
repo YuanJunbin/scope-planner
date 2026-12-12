@@ -2105,7 +2105,6 @@ void FFAPlannerNode::localTimerCallback()
                                                        primary_anchor_progress,
                                                        preview_plan,
                                                        plan_start_yaw,
-                                                       startup_escape_prefix.empty(),
                                                        "Local"))
                 {
                     clearSecondaryFovPlanVis(vis_layer);
@@ -5019,7 +5018,6 @@ bool FFAPlannerNode::publishRecedingPreviewFromAnchor(
     const PreviewProgressWindow &anchor_progress,
     const PreviewSegmentPlan &next_preview,
     double start_yaw,
-    bool allow_optimization,
     const char *log_prefix,
     bool inherit_corridor,
     bool *anchor_cell_unavailable)
@@ -5050,7 +5048,6 @@ bool FFAPlannerNode::publishRecedingPreviewFromAnchor(
                                       visibility_target,
                                       next_preview,
                                       start_yaw,
-                                      allow_optimization,
                                       preview_exec,
                                       inherit_corridor))
     {
@@ -5443,7 +5440,6 @@ bool FFAPlannerNode::handleRecedingPreviewAnchorReached(
                                          promoted_anchor_progress,
                                          next_preview,
                                          plan_start_yaw,
-                                         true,
                                          "Receding",
                                          true,
                                          &anchor_cell_unavailable);
@@ -5513,6 +5509,23 @@ traj_optimizer::BoundaryState FFAPlannerNode::makeOptimizerStartBoundaryState(
     return state;
 }
 
+bool FFAPlannerNode::lookaheadOnPublishedCorridor(std::string &reason) const
+{
+    const uint64_t la_id = plan_start_lookahead_.traj_id;
+    const uint64_t pc_id = published_corridor_.traj_id;
+    if (pc_id != 0 && pc_id == la_id)
+    {
+        return true;
+    }
+    // Trajectory ids grow with every publish. The lookahead moves to a new
+    // trajectory once the tracker reports progress on it, a tick or two after
+    // the publish; a trajectory newer than the corridor did not come from the
+    // optimizer.
+    reason = pc_id > la_id ? "the lookahead is still on the previous trajectory"
+                           : "the executing trajectory has no optimizer corridor";
+    return false;
+}
+
 bool FFAPlannerNode::makeInheritedCorridor(const openvdb::Vec3d &anchor,
                                            traj_optimizer::InheritedCorridor &out,
                                            std::string &reason) const
@@ -5524,9 +5537,8 @@ bool FFAPlannerNode::makeInheritedCorridor(const openvdb::Vec3d &anchor,
         reason = "no lookahead";
         return false;
     }
-    if (pc.traj_id == 0 || pc.traj_id != la.traj_id)
+    if (!lookaheadOnPublishedCorridor(reason))
     {
-        reason = "the executing trajectory has no optimizer corridor";
         return false;
     }
     if (la.at_end)
@@ -5663,9 +5675,8 @@ bool FFAPlannerNode::makeBrakingCorridor(traj_optimizer::InheritedCorridor &out,
         return false;  // nothing in flight
     }
     const PublishedCorridor &pc = published_corridor_;
-    if (pc.traj_id == 0 || pc.traj_id != la.traj_id)
+    if (!lookaheadOnPublishedCorridor(reason))
     {
-        reason = "the executing trajectory has no optimizer corridor";
         return false;
     }
     if (!traj_optimizer_->makeBrakingHead(pc.traj, pc.polytopes, pc.piece_poly, pc.cell_types, la.t_eval, out,
@@ -5723,21 +5734,25 @@ bool FFAPlannerNode::fillCommittedSegment(traj_optimizer::InheritedCorridor &&wi
 void FFAPlannerNode::refreshCommittedSegment()
 {
     committed_ = CommittedSegment{};
+    committed_missing_reason_.clear();
     traj_optimizer::InheritedCorridor witness;
     std::string reason;
     if (makeBrakingCorridor(witness, reason))
     {
+        // The map changed under the braking segment: reported whether or not
+        // this cycle plans.
         if (!fillCommittedSegment(std::move(witness), "brake", committed_, reason))
         {
             RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
-                                 "[Committed] braking segment unusable, replans start at the lookahead: %s",
-                                 reason.c_str());
+                                 "[Committed] braking segment unusable: %s", reason.c_str());
+            committed_missing_reason_ = reason;
         }
     }
-    else if (!reason.empty())
+    else
     {
-        RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
-                             "[Committed] no braking segment, replans start at the lookahead: %s", reason.c_str());
+        // Empty when nothing is in flight. Otherwise a plan made this cycle
+        // reports it (warnUncommittedStart); most cycles make none.
+        committed_missing_reason_ = reason;
     }
     std::lock_guard<std::mutex> lock(committed_end_mtx_);
     committed_end_valid_ = committed_.valid;
@@ -5757,6 +5772,25 @@ bool FFAPlannerNode::getPlanStartWithCommitment(Eigen::Vector3d &pos, double &ya
         pos = committed_.end;
     }
     return true;
+}
+
+void FFAPlannerNode::warnUncommittedStart(std::string_view log_prefix, const std::string &remainder_reason) const
+{
+    const LookaheadState &la = plan_start_lookahead_;
+    std::string why;
+    if (!committed_missing_reason_.empty())
+    {
+        why += " | braking segment: " + committed_missing_reason_;
+    }
+    if (!remainder_reason.empty())
+    {
+        why += " | remainder: " + remainder_reason;
+    }
+    RCLCPP_WARN(node_handle_->get_logger(),
+                "[%.*s][Committed] start at the lookahead at %.2f m/s without a committed segment "
+                "(no feasibility guarantee)%s",
+                static_cast<int>(log_prefix.size()), log_prefix.data(), la.valid ? la.vel.norm() : 0.0,
+                why.c_str());
 }
 
 bool FFAPlannerNode::startsAtCommittedEnd(const openvdb::Vec3d &p) const
@@ -5863,6 +5897,10 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
                         debug_info.witness_rejected ? debug_info.witness_reason.c_str() : "optimizer");
         }
     }
+    else if (!committed_missing_reason_.empty())
+    {
+        warnUncommittedStart("Path", std::string());
+    }
     if (!ok)
     {
         const std::vector<openvdb::Vec3d> path = withCommittedPrefix(waypoints);
@@ -5887,92 +5925,6 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
     publishSfcDebugVis(debug_info);
     publishOptimizedTrajectoryVis(plan.position_traj, &debug_info);
     return publishOptimizedPlanTrajectory(plan);
-}
-
-FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedStitchedTrajectory(
-    const std::vector<openvdb::Vec3d> &waypoints,
-    size_t split_index,
-    double start_yaw,
-    double split_yaw,
-    double final_yaw)
-{
-    PublishResult result;
-    if (disable_traj_opt_ || !traj_optimizer_ || waypoints.size() < 3 ||
-        split_index == 0 || split_index >= waypoints.size() - 1)
-    {
-        return result;
-    }
-
-    const traj_optimizer::BoundaryState stitched_start = makeOptimizerStartBoundaryState(waypoints.front());
-    const traj_optimizer::BoundaryState stitched_goal = makeBoundaryState(waypoints.back());
-
-    traj_optimizer::OptimizedPlan stitched_plan;
-    traj_optimizer::DebugInfo stitched_debug_info;
-    if (traj_optimizer_->optimizeStitchedPath(waypoints, split_index,
-                                              stitched_start, stitched_goal,
-                                              start_yaw, split_yaw, final_yaw,
-                                              stitched_plan, &stitched_debug_info))
-    {
-        publishSfcDebugVis(stitched_debug_info);
-        publishOptimizedTrajectoryVis(stitched_plan.position_traj, &stitched_debug_info);
-        return publishOptimizedPlanTrajectory(stitched_plan);
-    }
-
-    std::vector<openvdb::Vec3d> seg1(waypoints.begin(), waypoints.begin() + split_index + 1);
-    std::vector<openvdb::Vec3d> seg2(waypoints.begin() + split_index, waypoints.end());
-    if (seg1.size() < 2 || seg2.size() < 2)
-    {
-        return result;
-    }
-
-    const traj_optimizer::BoundaryState shared_state = makeBoundaryState(
-        waypoints[split_index], Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
-    const traj_optimizer::BoundaryState seg1_start = makeOptimizerStartBoundaryState(seg1.front());
-    const traj_optimizer::BoundaryState seg2_goal = makeBoundaryState(seg2.back());
-
-    traj_optimizer::OptimizedPlan plan1;
-    traj_optimizer::DebugInfo debug_info1;
-    if (!traj_optimizer_->optimizePath(seg1, seg1_start, shared_state,
-                                       start_yaw, split_yaw, plan1, &debug_info1))
-    {
-        clearOptimizedTrajectoryVis();
-        if (!debug_info1.corridor_hpolys.empty() || !debug_info1.inflated_points.empty())
-        {
-            publishSfcDebugVis(debug_info1);
-        }
-        else
-        {
-            clearSfcDebugVis();
-        }
-        return result;
-    }
-
-    traj_optimizer::OptimizedPlan plan2;
-    traj_optimizer::DebugInfo debug_info2;
-    if (!traj_optimizer_->optimizePath(seg2, shared_state, seg2_goal,
-                                       split_yaw, final_yaw, plan2, &debug_info2))
-    {
-        clearOptimizedTrajectoryVis();
-        if (!debug_info2.corridor_hpolys.empty() || !debug_info2.inflated_points.empty())
-        {
-            publishSfcDebugVis(debug_info2);
-        }
-        else
-        {
-            clearSfcDebugVis();
-        }
-        return result;
-    }
-
-    // Two-piece stitch fallback: tag plan1's end as the anchor before
-    // appending, so the stitched plan inherits a meaningful anchor_time.
-    // (append() promotes plan1.anchor_time onto the joined timeline.)
-    plan1.anchor_time = plan1.getTotalDuration();
-    traj_optimizer::OptimizedPlan stitched = plan1;
-    stitched.append(plan2);
-    publishSfcDebugVis(debug_info2);
-    publishOptimizedTrajectoryVis(stitched.position_traj, &debug_info2);
-    return publishOptimizedPlanTrajectory(stitched);
 }
 
 FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedVisibilityStitchedTrajectory(
@@ -6043,7 +5995,6 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
     const openvdb::Vec3d &visibility_target_world,
     const PreviewSegmentPlan &preview_plan,
     double start_yaw,
-    bool allow_optimization,
     PreviewTrajectoryExecutionResult &result,
     bool inherit_corridor)
 {
@@ -6056,18 +6007,9 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
         return false;
     }
 
-    // The seam-stitched fallback needs a path to the viewpoint with some
-    // length. A start in the viewpoint's own voxel has none (the searched
-    // path is that single voxel) and takes the visibility-polytope route
-    // only, like every other start.
+    // The searched path through the viewpoint, for the interpolated fallback.
     std::vector<openvdb::Vec3d> stitched =
         prependPathPrefix(path_prefix, entry_exec_path_short);
-    double seam_entry_length = 0.0;
-    for (size_t i = 0; i + 1 < stitched.size(); ++i)
-    {
-        seam_entry_length += (stitched[i + 1] - stitched[i]).length();
-    }
-    const bool have_seam_path = seam_entry_length > 1.0e-6;
     const size_t split_index = stitched.size() - 1;
     stitched.insert(stitched.end(),
                     preview_plan.exec_path.begin() + 1,
@@ -6107,21 +6049,22 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
             openvdb::Vec3d origin;
         };
         CommittedSegment remainder;
+        std::string remainder_reason;
         std::vector<Attempt> attempts;
         if (inherit_corridor)
         {
             traj_optimizer::InheritedCorridor witness_corridor;
-            std::string reason;
-            if (makeInheritedCorridor(observation_viewpoint, witness_corridor, reason) &&
-                fillCommittedSegment(std::move(witness_corridor), "remainder", remainder, reason))
+            if (makeInheritedCorridor(observation_viewpoint, witness_corridor, remainder_reason) &&
+                fillCommittedSegment(std::move(witness_corridor), "remainder", remainder, remainder_reason))
             {
                 attempts.push_back({&remainder, openvdb::Vec3d(remainder.end.x(), remainder.end.y(),
                                                                remainder.end.z())});
+                remainder_reason.clear();
             }
             else
             {
                 RCLCPP_WARN(node_handle_->get_logger(), "[%.*s][Committed] no remainder segment: %s",
-                            static_cast<int>(log_prefix.size()), log_prefix.data(), reason.c_str());
+                            static_cast<int>(log_prefix.size()), log_prefix.data(), remainder_reason.c_str());
             }
         }
         if (committed_.valid)
@@ -6156,12 +6099,11 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
                                          Eigen::Vector3d(attempt.origin.x(), attempt.origin.y(),
                                                          attempt.origin.z()));
             }
-            if (attempt.seg == nullptr && attempts.size() > 1)
+            // In flight with no committed segment to start from: one was
+            // tried above and failed, or the braking segment could not be made.
+            if (attempt.seg == nullptr && (attempts.size() > 1 || !committed_missing_reason_.empty()))
             {
-                RCLCPP_WARN(node_handle_->get_logger(),
-                            "[%.*s][Committed] visibility-cell route without a committed segment "
-                            "(no feasibility guarantee)",
-                            static_cast<int>(log_prefix.size()), log_prefix.data());
+                warnUncommittedStart(log_prefix, remainder_reason);
             }
             const PublishResult vis_pub =
                 tryPublishOptimizedVisibilityStitchedTrajectory(
@@ -6191,32 +6133,26 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
         }
     }
 
-    if (!have_visibility_opt && !have_seam_path)
-    {
-        RCLCPP_WARN(node_handle_->get_logger(),
-                    "[%.*s][VisCell] visibility-cell optimize failed from a start in the viewpoint's voxel; "
-                    "publishing nothing this cycle",
-                    static_cast<int>(log_prefix.size()), log_prefix.data());
-        return false;
-    }
     if (!have_visibility_opt)
     {
+        // Last resort: the searched path itself, interpolated at cruise
+        // speed, turning to the observation yaw at the viewpoint. It lies in
+        // certified voxels; it carries no dynamic feasibility and no corridor
+        // for the next plan to commit to.
         RCLCPP_WARN(node_handle_->get_logger(),
-                    "[%.*s][VisCell] visibility-cell optimize failed, falling back to seam-stitched optimizer/interpolator",
+                    "[%.*s][VisCell] no optimized trajectory through the visibility polytope; "
+                    "publishing the interpolated path",
                     static_cast<int>(log_prefix.size()), log_prefix.data());
-        const PublishResult seam_pub = interpolateAndPublishStitchedTrajectory(
+        const PublishResult interp_pub = interpolateAndPublishStitchedTrajectory(
             stitched,
             split_index,
             start_yaw,
             observation_yaw,
-            preview_plan.target_yaw,
-            allow_optimization);
-        // Visibility-cell anchor is unused on the seam fallback; the seam
-        // itself doubles as the vp1 anchor for monitoring purposes.
-        if (seam_pub.published)
+            preview_plan.target_yaw);
+        if (interp_pub.published)
         {
-            result.trajectory_stamp = seam_pub.trajectory_stamp;
-            result.anchor_time = seam_pub.anchor_time;
+            result.trajectory_stamp = interp_pub.trajectory_stamp;
+            result.anchor_time = interp_pub.anchor_time;
         }
     }
 
@@ -6622,38 +6558,17 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishStitchedTraje
     size_t split_index,
     double start_yaw,
     double split_yaw,
-    double final_yaw,
-    bool allow_optimization)
+    double final_yaw)
 {
     PublishResult result;
-    // The stitched routes have no committed polytopes: a path from the
+    // An interpolated path has no committed polytopes: a path from the
     // committed end runs through the committed curve first.
     const std::vector<openvdb::Vec3d> waypoints = withCommittedPrefix(waypoints_in, &split_index);
-    if (waypoints.size() < 2)
+    clearOptimizedTrajectoryVis();
+    clearSfcDebugVis();
+    if (waypoints.size() < 2 || split_index >= waypoints.size())
     {
-        clearOptimizedTrajectoryVis();
-        clearSfcDebugVis();
         return result;
-    }
-    allow_optimization = allow_optimization && !disable_traj_opt_;
-    if (allow_optimization)
-    {
-        PublishResult opt_result =
-            tryPublishOptimizedStitchedTrajectory(waypoints, split_index,
-                                                  start_yaw, split_yaw, final_yaw);
-        if (opt_result.published)
-        {
-            return opt_result;
-        }
-    }
-    if (!allow_optimization)
-    {
-        clearOptimizedTrajectoryVis();
-        clearSfcDebugVis();
-    }
-    if (split_index == 0 || split_index >= waypoints.size())
-    {
-        return interpolateAndPublishTrajectory(waypoints, start_yaw, final_yaw, allow_optimization);
     }
     if (interpolate_step_ <= 0.0 || cruise_speed_ <= 0.0)
     {
@@ -6674,7 +6589,13 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishStitchedTraje
     const double split_len = prefix_len[split_index];
     if (total_len < 1e-6 || split_len < 1e-6)
     {
-        return interpolateAndPublishTrajectory(waypoints, start_yaw, final_yaw, allow_optimization);
+        // Nothing before the viewpoint: the path starts there, at time 0.
+        result = interpolateAndPublishTrajectory(waypoints, start_yaw, final_yaw, false);
+        if (result.published)
+        {
+            result.anchor_time = 0.0;
+        }
+        return result;
     }
 
     // Unwrap the split and final yaws relative to start_yaw so the yaw

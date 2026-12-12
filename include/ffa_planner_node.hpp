@@ -606,8 +606,7 @@ private:
         size_t split_index,
         double start_yaw,
         double split_yaw,
-        double final_yaw,
-        bool allow_optimization = true);
+        double final_yaw);
     // Degenerate-input fallback used only by interpolateAndPublishTrajectory
     // when total path length collapses to zero. Not a planner-level branch.
     PublishResult publishYawOnlyDegenerateTrajectory(const Eigen::Vector3d &pos,
@@ -737,12 +736,6 @@ private:
     PublishResult tryPublishOptimizedTrajectory(const std::vector<openvdb::Vec3d> &waypoints,
                                                 double start_yaw,
                                                 double final_yaw);
-    PublishResult tryPublishOptimizedStitchedTrajectory(
-        const std::vector<openvdb::Vec3d> &waypoints,
-        size_t split_index,
-        double start_yaw,
-        double split_yaw,
-        double final_yaw);
     // Through the visibility polytope of the viewpoint where path_in ends
     // and path_out starts. path_in may be empty when start_point is that
     // viewpoint.
@@ -767,6 +760,9 @@ private:
     // False with an empty reason when there is nothing to inherit (no plan
     // in flight, or at rest); with a reason when the plan cannot provide one.
     bool makeBrakingCorridor(traj_optimizer::InheritedCorridor &out, std::string &reason) const;
+    // Whether plan_start_lookahead_ lies on the trajectory published_corridor_
+    // belongs to; `reason` says why not.
+    bool lookaheadOnPublishedCorridor(std::string &reason) const;
 
     // Committed segment: the part of the executing plan a replan from
     // plan_start_lookahead_ (p0) cannot avoid, from p0 to where the plan comes
@@ -801,6 +797,11 @@ private:
     std::vector<openvdb::Vec3d> withCommittedPrefix(const std::vector<openvdb::Vec3d> &path,
                                                     size_t *split_index = nullptr) const;
     CommittedSegment committed_;  // local callback group only
+    // Why committed_ is not valid although the lookahead is in flight; empty
+    // at rest.
+    std::string committed_missing_reason_;
+    // A plan that starts at the lookahead although it is in flight.
+    void warnUncommittedStart(std::string_view log_prefix, const std::string &remainder_reason) const;
     mutable std::mutex committed_end_mtx_;
     bool committed_end_valid_ = false;
     Eigen::Vector3d committed_end_{0.0, 0.0, 0.0};
@@ -821,7 +822,6 @@ private:
                                       const openvdb::Vec3d &visibility_target_world,
                                       const PreviewSegmentPlan &preview_plan,
                                       double start_yaw,
-                                      bool allow_optimization,
                                       PreviewTrajectoryExecutionResult &result,
                                       bool inherit_corridor = false);
     PublishResult publishOptimizedPlanTrajectory(const traj_optimizer::OptimizedPlan &plan);
@@ -1021,7 +1021,6 @@ private:
                                           const PreviewProgressWindow &anchor_progress,
                                           const PreviewSegmentPlan &next_preview,
                                           double start_yaw,
-                                          bool allow_optimization,
                                           const char *log_prefix,
                                           bool inherit_corridor = false,
                                           bool *anchor_cell_unavailable = nullptr);

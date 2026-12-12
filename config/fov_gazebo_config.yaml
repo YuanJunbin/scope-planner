@@ -162,8 +162,6 @@
     traj_opt.brake_acc: 3.0
     traj_opt.brake_time_margin: 1.2
     traj_opt.brake_min_speed: 0.05
-    traj_opt.stitched_seam_pos_weight: 1.0e+4
-    traj_opt.stitched_seam_yaw_weight: 1.0e+4
     traj_opt.visibility_min_pieces: 2
 
     traj_opt.max_vel: 1.0

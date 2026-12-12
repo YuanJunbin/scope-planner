@@ -13,8 +13,9 @@
 //   1. It exists whenever the witness voxel is visible.
 //   2. It contains the witness cube shrunk by (growth + seed_gap), so the
 //      witness centre is an interior point, at least that far from any face.
-//   3. Every voxel it meets is visible: it is disjoint from the cube of
-//      every voxel outside the visible component of the witness.
+//   3. Every voxel it meets is visible: it is disjoint from the grown cube
+//      of every voxel outside the visible component of the witness, tested
+//      or not.
 //
 // From 2, any convex body with interior that contains the witness centre
 // overlaps the polytope in a set with interior, so a corridor that ends at
@@ -152,15 +153,16 @@ inline bool build(const VoxelBox &visible,
         }
     }
 
-    // Bounded by the cubes of the component's own bounding box, so the
-    // polytope cannot leave the tested box either.
+    // Bounded by the component's own bounding box, so the polytope cannot
+    // leave the tested box either. The voxels beyond it are untested, hence
+    // obstacles like the shell: the bound stops at their grown cubes.
     Eigen::Matrix<double, 6, 4> bd = Eigen::Matrix<double, 6, 4>::Zero();
     for (int a = 0; a < 3; ++a)
     {
         bd(2 * a, a) = 1.0;
-        bd(2 * a, 3) = -(cmax(a) + 0.5);
+        bd(2 * a, 3) = -(cmax(a) + 0.5 - growth);
         bd(2 * a + 1, a) = -1.0;
-        bd(2 * a + 1, 3) = cmin(a) - 0.5;
+        bd(2 * a + 1, 3) = cmin(a) - 0.5 + growth;
     }
 
     Eigen::Matrix3Xd centers(3, static_cast<Eigen::Index>(shell.size()));

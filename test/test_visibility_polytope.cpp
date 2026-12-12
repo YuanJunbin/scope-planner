@@ -4,8 +4,9 @@
 // Properties of visibility_polytope::build on random visible sets:
 //  1. It succeeds whenever the witness voxel is visible.
 //  2. Every face is at least the seed half-width from the witness centre.
-//  3. It has no interior point in the cube of any voxel outside the visible
-//     component (checked for every voxel of the padded box, by LP).
+//  3. It has no interior point in the grown cube of any voxel outside the
+//     visible component (checked for every voxel of the padded box, by LP).
+//     The padding is the untested layer around the box.
 //  4. Hinge: a cone with its apex at the witness centre, however narrow,
 //     overlaps it in a set with interior.
 //  5. With only the witness visible it stays inside the witness cube.
@@ -232,8 +233,8 @@ int main()
             ++seed_sized;
         }
 
-        // 3. No interior point in any voxel outside the component, including
-        //    the untested layer around the box.
+        // 3. No interior point in the grown cube of any voxel outside the
+        //    component, including the untested layer around the box.
         for (c.z() = w.lo.z() - 1; c.z() <= w.hi.z() + 1; ++c.z())
             for (c.y() = w.lo.y() - 1; c.y() <= w.hi.y() + 1; ++c.y())
                 for (c.x() = w.lo.x() - 1; c.x() <= w.hi.x() + 1; ++c.x())
@@ -243,7 +244,7 @@ int main()
                         continue;
                     }
                     ++cubes_checked;
-                    const double r = chebRadius(stack(P, cubeRows(c.cast<double>(), 0.5)));
+                    const double r = chebRadius(stack(P, cubeRows(c.cast<double>(), 0.5 + growth)));
                     max_leak = std::max(max_leak, r);
                     CHECK(r <= 1e-9, "iter %d: reaches %.2e into voxel (%d,%d,%d) outside the component",
                           iter, r, c.x(), c.y(), c.z());
@@ -263,11 +264,12 @@ int main()
         // 5. Alone, the witness yields a polytope inside its own cube.
         if (kind == 0)
         {
-            const double out = chebRadius(P) - 0.5;
+            const double out = chebRadius(P) - (0.5 - growth);
             Eigen::Matrix3Xd V;
             CHECK(geo_utils::enumerateVs(P, V), "iter %d: no vertices", iter);
             const double reach = (V.colwise() - wc).cwiseAbs().maxCoeff();
-            CHECK(reach <= 0.5 + 1e-9 && out <= 1e-9, "iter %d: lone witness polytope reaches %.6f", iter, reach);
+            CHECK(reach <= 0.5 - growth + 1e-9 && out <= 1e-9, "iter %d: lone witness polytope reaches %.6f", iter,
+                  reach);
         }
     }
 
