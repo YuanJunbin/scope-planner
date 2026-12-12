@@ -104,6 +104,9 @@ struct InheritedCorridor
     Eigen::VectorXd times;
     // Time on that plan where it stops (the end).
     double tau_end = 0.0;
+    // Times on that plan between which its curve lies in each polytope:
+    // polytope i holds [tau_bounds(i), tau_bounds(i + 1)].
+    Eigen::VectorXd tau_bounds;
     // What was inherited, for logs (e.g. the braking parameters).
     std::string note;
 };
@@ -366,7 +369,17 @@ public:
     // the start and end lie in its first and last polytopes, and no polytope
     // holds an uncertified voxel (a voxel flipped to occupied, outside
     // SCOPE's assumptions). Sets reason when not.
-    bool checkInheritedCorridor(const InheritedCorridor &inherited, std::string &reason) const;
+    // With `offenders`, per polytope, the centre of every uncertified cube
+    // that reaches into it (the scan then does not stop at the first).
+    bool checkInheritedCorridor(const InheritedCorridor &inherited, std::string &reason,
+                                std::vector<std::vector<Eigen::Vector3d>> *offenders = nullptr) const;
+    // The map changed under an inherited corridor: rebuilds each polytope
+    // that `cubes[i]` reach into, inside itself and around the part of the
+    // committed curve it holds (`curve[i]`, points on that curve), with those
+    // cubes as obstacles. False when a cube cannot be separated from the
+    // curve; the polytopes done before that stay cut.
+    bool cutInheritedCorridor(InheritedCorridor &inherited, const std::vector<std::vector<Eigen::Vector3d>> &cubes,
+                              const std::vector<Eigen::Matrix3Xd> &curve, std::string &reason) const;
 
     // Growth (metres per face) of the obstacle cubes the corridor builder
     // separates the path from. The path shortener's line of sight must use

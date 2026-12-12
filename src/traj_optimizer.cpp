@@ -2991,6 +2991,12 @@ bool TrajOptimizer::makeBrakingHead(const ::Trajectory<5> &traj,
     out.start.acc = traj.getAcc(t0);
     out.end = traj.getPos(tau_stop);
     out.tau_end = tau_stop;
+    out.tau_bounds.resize(n + 1);
+    out.tau_bounds(0) = t0;
+    for (int i = 0; i < n; ++i)
+    {
+        out.tau_bounds(i + 1) = (i + 1 < n) ? switches[i] : tau_stop;
+    }
 
     std::ostringstream o;
     o << std::fixed << std::setprecision(2);
@@ -3044,8 +3050,14 @@ bool TrajOptimizer::checkCommittedJunction(const InheritedCorridor &inherited,
     return true;
 }
 
-bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, std::string &reason) const
+bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, std::string &reason,
+                                           std::vector<std::vector<Eigen::Vector3d>> *offenders) const
 {
+    if (offenders != nullptr)
+    {
+        offenders->assign(inherited.polytopes.size(), {});
+    }
+    bool found = false;
     if (inherited.polytopes.empty())
     {
         reason = "no polytopes";
@@ -3110,6 +3122,15 @@ bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, s
                         center.z() - half;
                     if (geo_utils::overlap(h, cube, 1.0e-6))
                     {
+                        // Every such cube of every polytope, when asked for.
+                        if (offenders != nullptr)
+                        {
+                            (*offenders)[i].push_back(center);
+                            if (found)
+                            {
+                                continue;
+                            }
+                        }
                         // Diagnostic: was it already uncertified when the
                         // polytope was built (a corridor bug), or did it flip?
                         std::string when = "no build snapshot";
@@ -3151,9 +3172,84 @@ bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, s
                           << (i < inherited.types.size() ? inherited.types[i] : -1) << ") by " << lo_t << " m, "
                           << when;
                         reason = o.str();
-                        return false;
+                        found = true;
+                        if (offenders == nullptr)
+                        {
+                            return false;
+                        }
                     }
                 }
+    }
+    return !found;
+}
+
+bool TrajOptimizer::cutInheritedCorridor(InheritedCorridor &inherited,
+                                         const std::vector<std::vector<Eigen::Vector3d>> &cubes,
+                                         const std::vector<Eigen::Matrix3Xd> &curve, std::string &reason) const
+{
+    const size_t n = inherited.polytopes.size();
+    if (cubes.size() != n || curve.size() != n)
+    {
+        reason = "no committed curve for the polytopes";
+        return false;
+    }
+    const double half = 0.5 * map_manager_->get_grid_transform()->voxelSize()[0] - box_obstacle_tolerance_;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (cubes[i].empty())
+        {
+            continue;
+        }
+        Eigen::MatrixX4d bd = inherited.polytopes[i];
+        bd.array().colwise() /= bd.leftCols<3>().rowwise().norm().array();
+        // The curve lies in its polytope up to the containment tolerance;
+        // points on the outer side of a face by less than that carry no
+        // information the others lack.
+        std::vector<int> keep;
+        for (Eigen::Index c = 0; c < curve[i].cols(); ++c)
+        {
+            const double out = (bd.leftCols<3>() * curve[i].col(c) + bd.rightCols<1>()).maxCoeff();
+            if (out > kContainmentTol)
+            {
+                std::ostringstream o;
+                o << std::setprecision(3) << "the committed curve leaves polytope " << i << " by " << out << " m";
+                reason = o.str();
+                return false;
+            }
+            if (out <= 0.0)
+            {
+                keep.push_back(static_cast<int>(c));
+            }
+        }
+        if (keep.empty())
+        {
+            reason = "no committed curve inside polytope " + std::to_string(i);
+            return false;
+        }
+        Eigen::Matrix3Xd seeds(3, static_cast<Eigen::Index>(keep.size()));
+        for (size_t k = 0; k < keep.size(); ++k)
+        {
+            seeds.col(static_cast<Eigen::Index>(k)) = curve[i].col(keep[k]);
+        }
+        Eigen::Matrix3Xd centers(3, static_cast<Eigen::Index>(cubes[i].size()));
+        for (size_t k = 0; k < cubes[i].size(); ++k)
+        {
+            centers.col(static_cast<Eigen::Index>(k)) = cubes[i][k];
+        }
+        Eigen::MatrixX4d cut;
+        if (!firi::firiBoxes(bd, centers, half, seeds, cut))
+        {
+            reason = "a cube meets the committed curve in polytope " + std::to_string(i);
+            return false;
+        }
+        const Eigen::ArrayXd norms = cut.leftCols<3>().rowwise().norm();
+        if (cut.rows() == 0 || (norms <= 1.0e-12).any())
+        {
+            reason = "degenerate cut of polytope " + std::to_string(i);
+            return false;
+        }
+        cut.array().colwise() /= norms;
+        inherited.polytopes[i] = cut;
     }
     return true;
 }

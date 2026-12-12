@@ -5604,6 +5604,7 @@ bool FFAPlannerNode::makeInheritedCorridor(const openvdb::Vec3d &anchor,
     out.polytopes.clear();
     out.types.clear();
     std::vector<int> counts;
+    std::vector<double> bounds{t};
     int last = -1;
     for (const Piece &p : pieces)
     {
@@ -5612,10 +5613,14 @@ bool FFAPlannerNode::makeInheritedCorridor(const openvdb::Vec3d &anchor,
             out.polytopes.push_back(pc.polytopes[p.poly]);
             out.types.push_back(p.poly < static_cast<int>(pc.cell_types.size()) ? pc.cell_types[p.poly] : -1);
             counts.push_back(0);
+            bounds.push_back(bounds.back());
             last = p.poly;
         }
         ++counts.back();
+        bounds.back() += p.duration;
     }
+    bounds.back() = total;
+    out.tau_bounds = Eigen::Map<const Eigen::VectorXd>(bounds.data(), static_cast<Eigen::Index>(bounds.size()));
     out.pieces = Eigen::Map<const Eigen::VectorXi>(counts.data(), static_cast<Eigen::Index>(counts.size()));
     out.knots.resize(3, static_cast<Eigen::Index>(pieces.size()));
     out.times.resize(static_cast<Eigen::Index>(pieces.size()));
@@ -5709,14 +5714,77 @@ bool FFAPlannerNode::fillCommittedSegment(traj_optimizer::InheritedCorridor &&wi
         reason = "no polytopes";
         return false;
     }
-    if (!traj_optimizer_->checkInheritedCorridor(witness, reason))
-    {
-        return false;
-    }
     const PublishedCorridor &pc = published_corridor_;
     const double total = pc.traj.getTotalDuration();
     const double t0 = std::clamp(plan_start_lookahead_.t_eval, 0.0, total);
     const double t1 = std::clamp(witness.tau_end, t0, total);
+    std::vector<std::vector<Eigen::Vector3d>> cubes;
+    if (!traj_optimizer_->checkInheritedCorridor(witness, reason, &cubes))
+    {
+        size_t n_cubes = 0, n_polys = 0;
+        for (const auto &c : cubes)
+        {
+            n_cubes += c.size();
+            n_polys += c.empty() ? 0 : 1;
+        }
+        if (n_cubes == 0 || witness.tau_bounds.size() != static_cast<Eigen::Index>(witness.polytopes.size()) + 1)
+        {
+            return false;  // not a map change, or nothing to cut around
+        }
+        // The map changed under the segment: uncertified cubes now reach into
+        // its polytopes. Each such polytope is rebuilt inside itself around
+        // the committed curve with those cubes as obstacles, so the segment
+        // is kept unless a cube meets the curve itself.
+        const double half = 0.5 * voxel_size_ + traj_optimizer_->obstacleCubeGrowth();
+        std::vector<Eigen::Matrix3Xd> curve(witness.polytopes.size());
+        double gap = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < curve.size(); ++i)
+        {
+            const double ta = std::clamp(witness.tau_bounds(static_cast<Eigen::Index>(i)), 0.0, total);
+            const double tb = std::clamp(witness.tau_bounds(static_cast<Eigen::Index>(i) + 1), ta, total);
+            std::vector<Eigen::Vector3d> pts;
+            for (double t = ta;; t += 0.01)
+            {
+                pts.push_back(pc.traj.getPos(std::min(t, tb)));
+                if (t >= tb)
+                {
+                    break;
+                }
+            }
+            curve[i].resize(3, static_cast<Eigen::Index>(pts.size()));
+            for (size_t k = 0; k < pts.size(); ++k)
+            {
+                curve[i].col(static_cast<Eigen::Index>(k)) = pts[k];
+                for (const auto &poly_cubes : cubes)
+                {
+                    for (const Eigen::Vector3d &c : poly_cubes)
+                    {
+                        gap = std::min(gap, ((pts[k] - c).cwiseAbs().array() - half).max(0.0).matrix().norm());
+                    }
+                }
+            }
+        }
+        std::ostringstream o;
+        o << std::fixed << std::setprecision(3) << " | [FlipDiag] " << kind << " " << (t1 - t0) << " s: " << n_cubes
+          << " cube(s) in " << n_polys << " of " << witness.polytopes.size() << " polytope(s), " << gap
+          << " m from the committed curve";
+        std::string cut_reason;
+        if (!traj_optimizer_->cutInheritedCorridor(witness, cubes, curve, cut_reason))
+        {
+            reason += o.str() + " | not cut: " + cut_reason;
+            return false;
+        }
+        std::string recheck;
+        if (!traj_optimizer_->checkInheritedCorridor(witness, recheck))
+        {
+            reason += o.str() + " | still uncertified after the cut: " + recheck;
+            return false;
+        }
+        RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
+                             "[Committed] %s segment kept, polytope(s) cut: %s%s", kind, reason.c_str(),
+                             o.str().c_str());
+        reason.clear();
+    }
     constexpr double kPrefixDt = 0.05;
     for (double t = t0; t < t1; t += kPrefixDt)
     {
