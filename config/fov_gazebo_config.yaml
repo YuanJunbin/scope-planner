@@ -103,6 +103,8 @@
     # FOV A*
     fov_astar_allocate_num:     500000
     fov_astar_max_search_time:  0.1
+    fov_astar_no_certified_search_time: 0.5   # limit while no certified goal is found: lets the wall-bounded search exhaust (measured 0.29-0.30 s with occupancy-inflation traversal)
+    fov_expand_goal_cells: true               # FOV-clear search also expands cells that pass the goal test: enumerates the whole visible region inside the wall, not just its front layer
     fov_astar_lambda_heu:       2.0
 
     # Observe A* (occlusion clearing — find viewpoint to observe a single unknown)
@@ -135,6 +137,22 @@
     vis_debug_tree: true
     vis_fov_debug_tree: true
     vis_traj_optimizer: true
+
+    # Completeness diagnostic: run the candidate searches to exhaustion inside
+    # a wall at the sensing range and log the result ([ExhDiag], [GuideDiag]).
+    # Blocks the planning loop for up to cap_s per search; keep false in flight.
+    diag_candidate_exhaust: false
+    diag_candidate_exhaust_cap_s: 3.0
+    diag_candidate_exhaust_max: 200
+    # Viewpoint candidate searches (FOV clear + observe). The view wall bounds
+    # the search by the largest viewpoint distance and height around its
+    # target, so "exhausted" is reached in bounded time. With occupancy-
+    # inflation traversal the search also steps through inflated cells that
+    # are not occupied (never viewpoints; contaminated; cost x multiplier).
+    view_wall_enable: true
+    view_wall_margin: 0.2
+    occ_inflation_traversal: true
+    occ_inflation_cost_multiplier: 20.0
 
     # Trajectory optimizer (GCOPTER-style backend on top of searched path)
     traj_opt.corridor_progress: 1.0

@@ -211,12 +211,52 @@ void FFAPlannerNode::initialize()
     observe_astar_.setFovConfig(fov_cfg_);
     observe_astar_.setAnchorBias(anchor_bias_away_weight_, anchor_bias_max_multiplier_);
     observe_astar_.setOccShellSkipVoxels(observe_graze_skip_vox_);
+    // The observe search always looks for viewpoints of one unknown voxel, so
+    // its wall and traversal mode are fixed. The FOV search also serves the
+    // preview plan and sets them per call (buildTargetCentricFovPlan).
+    observe_astar_.setViewWall(view_wall_enable_, view_wall_margin_);
+    observe_astar_.setOccInflationTraversal(occ_inflation_traversal_, occ_inflation_cost_multiplier_);
+    RCLCPP_INFO(node_handle_->get_logger(),
+                "[Init] viewpoint search: view wall %s (margin %.2f m), occupancy-inflation traversal %s (cost x%.1f), goal cells %s",
+                view_wall_enable_ ? "ON" : "off", view_wall_margin_,
+                occ_inflation_traversal_ ? "ON" : "off", occ_inflation_cost_multiplier_,
+                fov_expand_goal_cells_ ? "expanded" : "not expanded");
 
     AstarParams cap;
     cap.allocate_num = connect_astar_allocate_num_;
     cap.max_search_time = connect_astar_max_search_time_;
     cap.lambda_heu = connect_astar_lambda_heu_;
     connect_astar_.initialize(map_manager_, cap);
+
+    if (diag_candidate_exhaust_)
+    {
+        AstarParams dp;
+        dp.allocate_num = 1000;  // the labelled searches keep their own nodes
+        dp.max_search_time = diag_candidate_exhaust_cap_s_;
+        dp.lambda_heu = fov_astar_lambda_heu_;
+        diag_fov_astar_.initialize(map_manager_, dp);
+        diag_fov_astar_.setFovConfig(fov_cfg_);
+        diag_fov_astar_.setClearProfile(FovClearProfileKind::STANDARD, fov_standard_profile_);
+        diag_fov_astar_.setClearProfile(FovClearProfileKind::TIGHT, fov_tight_profile_);
+        diag_fov_astar_.setActiveClearProfile(FovClearProfileKind::STANDARD);
+        diag_fov_astar_.setAnchorBias(anchor_bias_away_weight_, anchor_bias_max_multiplier_);
+        diag_fov_astar_.setClearanceSoftCost(clearance_soft_cost_multiplier_);
+        diag_fov_astar_.setViewWall(true, view_wall_margin_);
+        diag_fov_astar_.setOccInflationTraversal(occ_inflation_traversal_, occ_inflation_cost_multiplier_);
+        diag_fov_astar_.setExpandGoalCells(fov_expand_goal_cells_);
+
+        dp.lambda_heu = observe_astar_lambda_heu_;
+        diag_observe_astar_.initialize(map_manager_, dp);
+        diag_observe_astar_.setFovConfig(fov_cfg_);
+        diag_observe_astar_.setAnchorBias(anchor_bias_away_weight_, anchor_bias_max_multiplier_);
+        diag_observe_astar_.setOccShellSkipVoxels(observe_graze_skip_vox_);
+        diag_observe_astar_.setClearanceSoftCost(clearance_soft_cost_multiplier_);
+        diag_observe_astar_.setViewWall(true, view_wall_margin_);
+        diag_observe_astar_.setOccInflationTraversal(occ_inflation_traversal_, occ_inflation_cost_multiplier_);
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[ExhDiag] candidate-exhaustion diagnostic ON (cap %.1f s per search, wall margin %.2f m)",
+                    diag_candidate_exhaust_cap_s_, view_wall_margin_);
+    }
 
     // Soft standoff from occ-inflated space on the geometry-shaping searches
     // (fov/observe/connect). Guidance A*s stay at 1.0: their result is
@@ -422,6 +462,13 @@ void FFAPlannerNode::setup_parameters()
     param_set("vox_size", 0.2, voxel_size_);
     param_set("vis_debug_tree", false, vis_debug_tree_);
     param_set("vis_fov_debug_tree", false, vis_fov_debug_tree_);
+    param_set("diag_candidate_exhaust", false, diag_candidate_exhaust_);
+    param_set("diag_candidate_exhaust_cap_s", 3.0, diag_candidate_exhaust_cap_s_);
+    param_set("diag_candidate_exhaust_max", 60, diag_candidate_exhaust_max_);
+    param_set("view_wall_enable", true, view_wall_enable_);
+    param_set("view_wall_margin", 0.2, view_wall_margin_);
+    param_set("occ_inflation_traversal", true, occ_inflation_traversal_);
+    param_set("occ_inflation_cost_multiplier", 20.0, occ_inflation_cost_multiplier_);
     param_set("vis_traj_optimizer", true, vis_traj_optimizer_);
 
     param_set("local_timer_period", 0.5, local_timer_period_);
@@ -464,6 +511,8 @@ void FFAPlannerNode::setup_parameters()
 
     param_set("fov_astar_allocate_num", 500000, fov_astar_allocate_num_);
     param_set("fov_astar_max_search_time", 0.1, fov_astar_max_search_time_);
+    param_set("fov_astar_no_certified_search_time", 0.5, fov_astar_no_certified_search_time_);
+    param_set("fov_expand_goal_cells", true, fov_expand_goal_cells_);
     param_set("fov_astar_lambda_heu", 2.0, fov_astar_lambda_heu_);
 
     param_set("observe_astar_allocate_num", 500000, observe_astar_allocate_num_);
@@ -685,7 +734,24 @@ bool FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
     blocked.erase(start_ijk);
     subgoal_guidance_astar_.setExtraBlockedVoxels(blocked);
     subgoal_guidance_astar_.reset();
+    const auto sg_t0 = std::chrono::steady_clock::now();
     const int sg_result = subgoal_guidance_astar_.search(start_ijk, goal_ijk);
+    if (diag_candidate_exhaust_)
+    {
+        const double sg_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - sg_t0)
+                                 .count();
+        const openvdb::Vec3d sw = grid_tf->indexToWorld(start_ijk);
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[GuideDiag] node %lu %s | %s | %.1f ms, %d expansions | blocked %zu | "
+                    "from [%.2f, %.2f, %.2f] to [%.2f, %.2f, %.2f]",
+                    static_cast<unsigned long>(node.node_id),
+                    sg_result == Astar::PATH_FOUND ? "found" : "FAILED",
+                    sg_result == Astar::PATH_FOUND ? "-" : subgoal_guidance_astar_.getLastFailureReasonString(),
+                    sg_ms, subgoal_guidance_astar_.getLastExpansions(), blocked.size(),
+                    sw.x(), sw.y(), sw.z(),
+                    node.goal_pos.x(), node.goal_pos.y(), node.goal_pos.z());
+    }
     if (sg_result != Astar::PATH_FOUND)
     {
         subgoal_guidance_astar_.clearExtraBlockedVoxels();
@@ -2712,6 +2778,28 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
                         std::chrono::steady_clock::now() - t0)
                         .count();
     observe_astar_.clearGoalCandidatePredicate();
+    {
+        // Completeness diagnostic: how the observe candidate search ended.
+        const GoalSearchStopReason stop = observe_astar_.getLastGoalSearchStopReason();
+        const ObserveAstar::SearchCounts &sc = observe_astar_.getSearchCounts();
+        const ViewWall &wall = observe_astar_.getLastViewWall();
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[Observe][Diag] unknown (%d,%d,%d) hit [%.2f, %.2f, %.2f] | stop=%s %.1f ms open_left=%zu | "
+                    "closed cert=%zu cont=%zu | wall r=%.2f h=%.2f at_wall cert=%zu cont=%zu | "
+                    "certified goals=%zu contaminated goals=%zu | occ_inflated closed=%zu sight_only goals=%zu",
+                    target_unknown.x(), target_unknown.y(), target_unknown.z(),
+                    hit_pt.x(), hit_pt.y(), hit_pt.z(),
+                    stop == GoalSearchStopReason::TIME_LIMIT          ? "time_limit"
+                    : stop == GoalSearchStopReason::EXHAUSTED         ? "exhausted"
+                    : stop == GoalSearchStopReason::EXHAUSTED_NO_GOAL ? "exhausted_no_goal"
+                                                                       : "none",
+                    obs_ms, sc.open_left, sc.closed_certified, sc.closed_contaminated,
+                    wall.enabled ? wall.radius : -1.0, wall.enabled ? wall.half_height : -1.0,
+                    sc.wall_certified, sc.wall_contaminated,
+                    observe_astar_.getCertifiedGoalCandidates().size(),
+                    observe_astar_.getContaminatedGoalCandidates().size(),
+                    sc.closed_occ_inflated, sc.sight_only_goals);
+    }
 
     if (layer == VisLayer::ROOT ? (pub_observe_debug_tree_->get_subscription_count() > 0)
                                 : (pub_subgoal_observe_debug_tree_->get_subscription_count() > 0))
@@ -3544,6 +3632,11 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
     fov_astar_.setTarget(target_hit);
     fov_astar_.setSearchAnchor(search_anchor);
     fov_astar_.setAllowSoftFrontierTraversal(allow_contaminated_traversal);
+    fov_astar_.setViewWall(view_wall_enable_, view_wall_margin_);
+    fov_astar_.setOccInflationTraversal(occ_inflation_traversal_, occ_inflation_cost_multiplier_);
+    // Both need the finite domain the wall gives.
+    fov_astar_.setNoCertifiedSearchTime(view_wall_enable_ ? fov_astar_no_certified_search_time_ : 0.0);
+    fov_astar_.setExpandGoalCells(view_wall_enable_ && fov_expand_goal_cells_);
     fov_astar_.clearEscapeCorridor();
     fov_astar_.setGoalCandidatePredicate(
         [this, &context](const SearchGoalCandidate &candidate, ReachLabel label)
@@ -3578,14 +3671,54 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
         RCLCPP_INFO(node_handle_->get_logger(),
                     "[FOV][Diag] no certified viewpoint | %s hit [%.2f, %.2f, %.2f] from [%.2f, %.2f, %.2f] | "
                     "stop=%s %.1f ms open_left=%zu | closed cert=%zu cont=%zu | cert in_range=%zu fov_ok=%zu "
-                    "visible=%zu rejected=%zu | nearest cert %.2f m (range %.2f..%.2f) | contaminated goals=%zu",
+                    "visible=%zu rejected=%zu | nearest cert %.2f m (range %.2f..%.2f) | contaminated goals=%zu | "
+                    "wall r=%.2f h=%.2f at_wall cert=%zu cont=%zu | occ_inflated closed=%zu sight_only goals=%zu",
                     profile_kind == FovClearProfileKind::STANDARD ? "standard" : "tight",
                     target_hit.x(), target_hit.y(), target_hit.z(),
                     start_world.x(), start_world.y(), start_world.z(),
                     stop_str, elapsed_ms_out, st.open_left, st.closed_certified, st.closed_contaminated,
                     st.cert_in_range, st.cert_fov_ok, st.cert_visible, st.cert_rejected, st.min_cert_dist,
                     fov_astar_.getActiveSafeMinRange(), fov_astar_.getActiveSafeRange(),
-                    fov_astar_.getContaminatedGoalCandidates().size());
+                    fov_astar_.getContaminatedGoalCandidates().size(),
+                    fov_astar_.getLastViewWall().enabled ? fov_astar_.getLastViewWall().radius : -1.0,
+                    fov_astar_.getLastViewWall().enabled ? fov_astar_.getLastViewWall().half_height : -1.0,
+                    st.wall_certified, st.wall_contaminated,
+                    st.closed_occ_inflated, st.sight_only_goals);
+        if (st.sight_only_goals > 0)
+        {
+            // Where the sight-only candidates lie relative to the target:
+            // height band and horizontal distance, split below / level / above.
+            size_t n_below = 0, n_level = 0, n_above = 0;
+            double z_min = 1.0e9, z_max = -1.0e9, r_min = 1.0e9, r_max = -1.0e9, g_min = 1.0e18;
+            double g_min_regular = 1.0e18, g_max_regular = -1.0;
+            for (const SearchGoalCandidate &c : fov_astar_.getContaminatedGoalCandidates())
+            {
+                if (!c.sight_only)
+                {
+                    g_min_regular = std::min(g_min_regular, c.g_score);
+                    g_max_regular = std::max(g_max_regular, c.g_score);
+                    continue;
+                }
+                const openvdb::Vec3d w = grid_tf->indexToWorld(c.coord);
+                const double dz = w.z() - target_hit.z();
+                const double r = std::hypot(w.x() - target_hit.x(), w.y() - target_hit.y());
+                ++(dz < -0.25 ? n_below : dz > 0.25 ? n_above : n_level);
+                z_min = std::min(z_min, w.z());
+                z_max = std::max(z_max, w.z());
+                r_min = std::min(r_min, r);
+                r_max = std::max(r_max, r);
+                g_min = std::min(g_min, c.g_score);
+            }
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[FOV][Diag] sight-only goals %zu: below=%zu level=%zu above=%zu (dz bands at +-0.25 m) | "
+                        "z %.2f..%.2f | horiz dist %.2f..%.2f m | min g %.0f | regular contaminated g %.0f..%.0f",
+                        st.sight_only_goals, n_below, n_level, n_above, z_min, z_max, r_min, r_max, g_min,
+                        g_min_regular, g_max_regular);
+        }
+        if (diag_candidate_exhaust_ && profile_kind == FovClearProfileKind::STANDARD)
+        {
+            runCandidateExhaustDiag(target_hit, search_anchor, search_start_ijk);
+        }
     }
 
     if (publish_debug_tree && vis_fov_debug_tree_)
@@ -3645,7 +3778,17 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
         return false;
     }
 
-    fov_astar_.pathShortenStrict(short_path_out);
+    // Only a certified path is flown. A contaminated one just carries its
+    // viewpoint (the child subgoal re-plans guidance from the robot), and with
+    // occupancy-inflation traversal it need not be body-feasible at all.
+    if (selected_label == ReachLabel::CERTIFIED)
+    {
+        fov_astar_.pathShortenStrict(short_path_out);
+    }
+    else
+    {
+        short_path_out.clear();
+    }
     if (short_path_out.empty())
     {
         short_path_out = raw_path_out;
@@ -3689,6 +3832,103 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
         candidate_snapshot_out->has_selected = true;
     }
     return valid_viewpoint;
+}
+
+// Completeness diagnostic, read-only for the planner state. For a hitpoint
+// whose budgeted FOV search found no certified viewpoint, run on separate
+// search instances and to exhaustion inside a wall at the sensing range:
+//   (1) the volume-clearing candidate search, and
+//   (2) the unknown-observation candidate search for up to three voxels of
+//       Omega(h).
+// Reports how long exhaustion takes and whether certified candidates exist.
+void FFAPlannerNode::runCandidateExhaustDiag(const openvdb::Vec3d &target_hit,
+                                             const openvdb::Vec3d &search_anchor,
+                                             const openvdb::Coord &search_start_ijk)
+{
+    auto grid_tf = map_manager_->get_grid_transform();
+    const openvdb::Coord target_ijk = openvdb::Coord::round(grid_tf->worldToIndex(target_hit));
+    if (static_cast<int>(diag_exhaust_done_.size()) >= diag_candidate_exhaust_max_ ||
+        !diag_exhaust_done_.insert(target_ijk).second)
+    {
+        return;
+    }
+    const auto stop_name = [](GoalSearchStopReason stop)
+    {
+        return stop == GoalSearchStopReason::TIME_LIMIT          ? "time_limit"
+               : stop == GoalSearchStopReason::EXHAUSTED         ? "exhausted"
+               : stop == GoalSearchStopReason::EXHAUSTED_NO_GOAL ? "exhausted_no_goal"
+                                                                  : "none";
+    };
+
+    diag_fov_astar_.setActiveClearProfile(FovClearProfileKind::STANDARD);
+    diag_fov_astar_.setTarget(target_hit);
+    diag_fov_astar_.setSearchAnchor(search_anchor);
+    diag_fov_astar_.setAllowSoftFrontierTraversal(true);
+    diag_fov_astar_.clearEscapeCorridor();
+    diag_fov_astar_.clearGoalCandidatePredicate();
+    diag_fov_astar_.reset();
+    auto t0 = std::chrono::steady_clock::now();
+    diag_fov_astar_.search(search_start_ijk, target_ijk);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    {
+        const GoalSearchStats &st = diag_fov_astar_.getLastGoalSearchStats();
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[ExhDiag][FOV] hit [%.2f, %.2f, %.2f] ijk (%d,%d,%d) | wall r=%.2f h=%.2f m | stop=%s %.1f ms open_left=%zu | "
+                    "closed cert=%zu cont=%zu | at wall cert=%zu cont=%zu | cert in_range=%zu fov_ok=%zu visible=%zu | "
+                    "certified goals=%zu contaminated goals=%zu | occ_inflated closed=%zu sight_only goals=%zu",
+                    target_hit.x(), target_hit.y(), target_hit.z(),
+                    target_ijk.x(), target_ijk.y(), target_ijk.z(),
+                    diag_fov_astar_.getLastViewWall().radius, diag_fov_astar_.getLastViewWall().half_height,
+                    stop_name(diag_fov_astar_.getLastGoalSearchStopReason()), ms, st.open_left,
+                    st.closed_certified, st.closed_contaminated, st.wall_certified, st.wall_contaminated,
+                    st.cert_in_range, st.cert_fov_ok, st.cert_visible,
+                    diag_fov_astar_.getCertifiedGoalCandidates().size(),
+                    diag_fov_astar_.getContaminatedGoalCandidates().size(),
+                    st.closed_occ_inflated, st.sight_only_goals);
+    }
+
+    const std::vector<openvdb::Coord> unknowns = occlusion_analyzer_.enumerateUnknownVoxels(target_hit);
+    if (unknowns.empty())
+    {
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[ExhDiag][Obs] hit [%.2f, %.2f, %.2f] has no unknown voxel in its kernel",
+                    target_hit.x(), target_hit.y(), target_hit.z());
+        return;
+    }
+    std::vector<size_t> picks{0};
+    if (unknowns.size() > 2)
+    {
+        picks.push_back(unknowns.size() / 2);
+    }
+    if (unknowns.size() > 1)
+    {
+        picks.push_back(unknowns.size() - 1);
+    }
+    for (const size_t idx : picks)
+    {
+        const openvdb::Coord u = unknowns[idx];
+        diag_observe_astar_.setTargetUnknown(u);
+        diag_observe_astar_.setSearchAnchor(search_anchor);
+        diag_observe_astar_.clearEscapeCorridor();
+        diag_observe_astar_.setAllowSoftFrontierTraversal(true);
+        diag_observe_astar_.clearGoalCandidatePredicate();
+        t0 = std::chrono::steady_clock::now();
+        diag_observe_astar_.search(search_start_ijk, u);
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const ObserveAstar::SearchCounts &dc = diag_observe_astar_.getSearchCounts();
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[ExhDiag][Obs] hit [%.2f, %.2f, %.2f] unknown (%d,%d,%d) #%zu of %zu | wall r=%.2f h=%.2f m | "
+                    "stop=%s %.1f ms open_left=%zu | closed cert=%zu cont=%zu | at wall cert=%zu cont=%zu | "
+                    "certified goals=%zu contaminated goals=%zu | occ_inflated closed=%zu sight_only goals=%zu",
+                    target_hit.x(), target_hit.y(), target_hit.z(), u.x(), u.y(), u.z(),
+                    idx, unknowns.size(),
+                    diag_observe_astar_.getLastViewWall().radius, diag_observe_astar_.getLastViewWall().half_height,
+                    stop_name(diag_observe_astar_.getLastGoalSearchStopReason()), ms, dc.open_left,
+                    dc.closed_certified, dc.closed_contaminated, dc.wall_certified, dc.wall_contaminated,
+                    diag_observe_astar_.getCertifiedGoalCandidates().size(),
+                    diag_observe_astar_.getContaminatedGoalCandidates().size(),
+                    dc.closed_occ_inflated, dc.sight_only_goals);
+    }
 }
 
 bool FFAPlannerNode::buildCertifiedAccessPath(const openvdb::Vec3d &start_world,
@@ -4792,6 +5032,12 @@ bool FFAPlannerNode::buildCertifiedPreviewSegment(
     fov_astar_.setTarget(search_window.window_end);
     fov_astar_.setSearchAnchor(anchor_viewpoint);
     fov_astar_.setAllowSoftFrontierTraversal(false);
+    // No view wall here: the search starts at vp1, which may lie outside the
+    // wall of window_end, and the progress samples are other targets.
+    fov_astar_.setViewWall(false);
+    // Unbounded domain: ordinary time limit, goal cells not expanded.
+    fov_astar_.setNoCertifiedSearchTime(0.0);
+    fov_astar_.setExpandGoalCells(false);
     fov_astar_.clearEscapeCorridor();
     fov_astar_.setPreviewProgressSamples(search_window.samples,
                                          search_window.sample_progress);

@@ -106,6 +106,7 @@ public:
     double getEarlyTerminateCost() const;
     const char *getLastFailureReasonString() const;
     bool lastSearchTimedOut() const;
+    int getLastExpansions() const { return expansions_; }
 
     // Public so the derived searches can read the configured weights.
     double lambda_heu_;

@@ -324,6 +324,60 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
     openvdb::Int32Grid::ConstAccessor inf_acc = map_manager_->get_inflated_accessor();
     openvdb::FloatGrid::ConstAccessor occ_acc = map_manager_->get_logocc_accessor();
 
+    view_wall_ = ViewWall{};
+    if (view_wall_enabled_)
+    {
+        view_wall_ = makeViewWall(active_safe_range_, cfg_.theta_u, cfg_.theta_d,
+                                  cfg_.body_roll, cfg_.body_pitch, t_bs_, view_wall_margin_,
+                                  map_manager_->get_grid_transform()->indexToWorld(start_ijk),
+                                  target_world_);
+    }
+
+    // Occupancy-inflation traversal (setOccInflationTraversal): a cell the
+    // inflation blocks is still passable for the search when it is not
+    // occupied itself, i.e. when a viewing ray passes it.
+    const bool see_through = occ_inflation_traversal_ && allow_soft_frontier_traversal_;
+    auto classify_cell = [&](const openvdb::Coord &c, int inflate_val, bool active) -> TraversalClass
+    {
+        TraversalClass cls = classifyTraversal(c, inflate_val, active);
+        if (see_through && cls == TraversalClass::BLOCKED_OCC)
+        {
+            float logodds = 0.0f;
+            const bool known = map_manager_->query_log_odds_at_index(c, logodds, occ_acc);
+            if (!(known && logodds > 0.0f))
+            {
+                cls = TraversalClass::OCC_INFLATED;
+            }
+        }
+        return cls;
+    };
+
+    // Every viewpoint has an unoccupied straight ray to the target, and the
+    // wall contains it. Linking the start to the target cell at the
+    // non-flyable cost therefore makes every viewpoint reachable by the
+    // search, independent of how the start connects to the target.
+    if (see_through && end_ijk != start_ijk)
+    {
+        int end_val = 0;
+        const bool end_active = map_manager_->query_is_inflated_at_index(end_ijk, end_val, inf_acc);
+        if (classify_cell(end_ijk, end_val, end_active) != TraversalClass::BLOCKED_OCC)
+        {
+            const openvdb::Coord d = end_ijk - start_ijk;
+            const double g0 = std::sqrt(double(d.x() * d.x() + d.y() * d.y() + d.z() * d.z())) *
+                              occ_inflation_cost_mult_ *
+                              std::max(cfg_.soft_frontier_cost_multiplier, 1.0);
+            const int cont_idx = labelIndex(ReachLabel::CONTAMINATED);
+            LabelSearchNode *link_node = make_node(
+                end_ijk, ReachLabel::CONTAMINATED, g0,
+                g0 + lambda_heu_ * computeHeuristic(end_ijk, end_ijk), start_node);
+            link_node->via_occ_inflation = true;
+            DualLabelRecord &end_rec = state_table_[end_ijk];
+            end_rec.open_nodes[cont_idx] = link_node;
+            end_rec.best_g[cont_idx] = g0;
+            open_set.push(link_node);
+        }
+    }
+
     while (!open_set.empty())
     {
         LabelSearchNode *cur = open_set.top();
@@ -352,6 +406,17 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
         // isGoalWithAccessor, split to count which test rejects a state.
         const bool cur_certified = cur->label == ReachLabel::CERTIFIED;
         const openvdb::Vec3d cur_world = map_manager_->get_grid_transform()->indexToWorld(cur->ijk);
+        // A state inside the occupancy inflation is passable for the search
+        // but the body cannot be there: never a viewpoint.
+        bool cur_occ_inflated = false;
+        if (see_through && !cur_certified)
+        {
+            int cur_val = 0;
+            const bool cur_active = map_manager_->query_is_inflated_at_index(cur->ijk, cur_val, inf_acc);
+            cur_occ_inflated =
+                classify_cell(cur->ijk, cur_val, cur_active) == TraversalClass::OCC_INFLATED;
+            goal_search_stats_.closed_occ_inflated += cur_occ_inflated ? 1 : 0;
+        }
         bool cur_is_goal = false;
         {
             const double dist = (cur_world - target_world_).length();
@@ -371,7 +436,7 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
             {
                 ++goal_search_stats_.closed_contaminated;
             }
-            if (evaluateFov(cur_world, target_world_).satisfied)
+            if (!cur_occ_inflated && evaluateFov(cur_world, target_world_).satisfied)
             {
                 goal_search_stats_.cert_fov_ok += cur_certified ? 1 : 0;
                 cur_is_goal = rayTraceClearWithAccessor(sensorWorldForTarget(cur_world, target_world_),
@@ -381,16 +446,15 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
         }
         if (cur_is_goal)
         {
-            const SearchGoalCandidate candidate{cur->ijk, cur->g_score};
+            SearchGoalCandidate candidate{cur->ijk, cur->g_score};
+            candidate.sight_only = cur->via_occ_inflation;
             const bool candidate_accepted =
                 !goal_candidate_predicate_ || goal_candidate_predicate_(candidate, cur->label);
             if (!candidate_accepted)
             {
                 goal_search_stats_.cert_rejected += cur_certified ? 1 : 0;
-                continue;
             }
-
-            if (cur->label == ReachLabel::CERTIFIED)
+            else if (cur->label == ReachLabel::CERTIFIED)
             {
                 if (!certified_found)
                 {
@@ -415,20 +479,29 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
                         }
                     }
                 }
+            }
+            else
+            {
+                if (best_contaminated_goal == nullptr ||
+                    cur->g_score < best_contaminated_goal->g_score)
+                {
+                    best_contaminated_goal = cur;
+                }
+                if (contaminated_goal_nodes_.find(cur->ijk) == contaminated_goal_nodes_.end())
+                {
+                    contaminated_goal_nodes_[cur->ijk] = cur;
+                    contaminated_goal_candidates_.push_back(candidate);
+                    goal_search_stats_.sight_only_goals += candidate.sight_only ? 1 : 0;
+                }
+            }
+            // A goal cell (accepted or rejected by the predicate) is expanded
+            // like any other when expand_goal_cells_ is set, so the candidate
+            // set is the whole visible region and not only the layer of it
+            // that faces the search tree.
+            if (!expand_goal_cells_)
+            {
                 continue;
             }
-
-            if (best_contaminated_goal == nullptr ||
-                cur->g_score < best_contaminated_goal->g_score)
-            {
-                best_contaminated_goal = cur;
-            }
-            if (contaminated_goal_nodes_.find(cur->ijk) == contaminated_goal_nodes_.end())
-            {
-                contaminated_goal_nodes_[cur->ijk] = cur;
-                contaminated_goal_candidates_.push_back(candidate);
-            }
-            continue;
         }
 
         if (max_search_time_ > 0.0)
@@ -436,7 +509,11 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
             const auto dt = std::chrono::steady_clock::now() - t0;
             const double elapsed =
                 std::chrono::duration_cast<std::chrono::duration<double>>(dt).count();
-            if (elapsed > max_search_time_)
+            const double time_limit =
+                (best_certified_goal != nullptr)
+                    ? max_search_time_
+                    : std::max(max_search_time_, no_certified_search_time_);
+            if (elapsed > time_limit)
             {
                 last_goal_search_stop_reason_ = GoalSearchStopReason::TIME_LIMIT;
                 goal_search_stats_.open_left = open_set.size();
@@ -456,6 +533,15 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
             }
         }
 
+        // View wall: no viewpoint lies beyond it, and neither does any part
+        // of a viewing ray, so the state is closed without being expanded.
+        if (view_wall_.outside(cur_world, target_world_))
+        {
+            ++(cur_certified ? goal_search_stats_.wall_certified
+                             : goal_search_stats_.wall_contaminated);
+            continue;
+        }
+
         // One probe and classification per neighbour; the standoff cost, the
         // pinch rule and the expansion below all read these (n26_edge.hpp).
         int nbr_val[27];
@@ -463,6 +549,7 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
         TraversalClass nbr_cls[27];
         uint32_t blocked_mask = 0;
         uint32_t soft_mask = 0;
+        uint32_t occ_inflated_mask = 0;
         bool near_occupancy = false;
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -480,10 +567,14 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
                     nbr_active[i] = map_manager_->query_is_inflated_at_index(c, nbr_val[i], inf_acc);
                     near_occupancy |=
                         nbr_active[i] && (nbr_val[i] % VDBMap::FRONTIER_INFLATION_DELTA) > 0;
-                    nbr_cls[i] = classifyTraversal(c, nbr_val[i], nbr_active[i]);
+                    nbr_cls[i] = classify_cell(c, nbr_val[i], nbr_active[i]);
                     if (nbr_cls[i] == TraversalClass::BLOCKED_OCC)
                     {
                         blocked_mask |= 1u << i;
+                    }
+                    else if (nbr_cls[i] == TraversalClass::OCC_INFLATED)
+                    {
+                        occ_inflated_mask |= 1u << i;
                     }
                     else if (nbr_cls[i] == TraversalClass::SOFT)
                     {
@@ -519,8 +610,18 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
                     const int inflate_val = nbr_val[i];
                     const bool is_inflated = nbr_active[i];
                     // The step's class is the worst over its target and side cells.
-                    const TraversalClass traversal =
-                        (soft_mask & n26::kSideMask[i]) ? TraversalClass::SOFT : nbr_cls[i];
+                    TraversalClass traversal = nbr_cls[i];
+                    if (occ_inflated_mask & n26::kSideMask[i])
+                    {
+                        traversal = TraversalClass::OCC_INFLATED;
+                    }
+                    else if (traversal != TraversalClass::OCC_INFLATED &&
+                             (soft_mask & n26::kSideMask[i]))
+                    {
+                        traversal = TraversalClass::SOFT;
+                    }
+                    const bool next_via_occ_inflation =
+                        cur->via_occ_inflation || traversal == TraversalClass::OCC_INFLATED;
 
                     const ReachLabel next_label = advanceLabel(cur->label, traversal);
                     if (certified_found && next_label == ReachLabel::CONTAMINATED)
@@ -536,6 +637,10 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
                     if (next_label == ReachLabel::CONTAMINATED)
                     {
                         step_cost *= std::max(cfg_.soft_frontier_cost_multiplier, 1.0);
+                    }
+                    if (traversal == TraversalClass::OCC_INFLATED)
+                    {
+                        step_cost *= occ_inflation_cost_mult_;
                     }
 
                     const double tentative_g = cur->g_score + step_cost;
@@ -568,6 +673,7 @@ int FovAstar::search(const openvdb::Coord &start_ijk,
                         nbr_node->f_score = tentative_f;
                         nbr_node->parent = cur;
                     }
+                    nbr_node->via_occ_inflation = next_via_occ_inflation;
                     open_set.push(nbr_node);
                 }
             }

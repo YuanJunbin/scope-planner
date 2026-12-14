@@ -187,9 +187,19 @@ void ObserveAstar::beginSearch(const openvdb::Coord &start_ijk)
     certified_found_ = false;
     best_certified_goal_ = nullptr;
     best_contaminated_goal_ = nullptr;
+    search_counts_ = SearchCounts{};
     session_valid_ = true;
     session_start_ = start_ijk;
     session_target_ = target_ijk_;
+    session_see_through_ = occ_inflation_traversal_ && allow_soft_frontier_traversal_;
+    view_wall_ = ViewWall{};
+    if (view_wall_enabled_ && map_manager_)
+    {
+        view_wall_ = makeViewWall(safe_range_, cfg_.theta_u, cfg_.theta_d,
+                                  cfg_.body_roll, cfg_.body_pitch, t_bs_, view_wall_margin_,
+                                  map_manager_->get_grid_transform()->indexToWorld(start_ijk),
+                                  target_world_);
+    }
 
     search_nodes_.push_back(std::make_unique<LabelSearchNode>());
     LabelSearchNode *start_node = search_nodes_.back().get();
@@ -209,6 +219,7 @@ void ObserveAstar::recordGoalCandidate(LabelSearchNode *cur, bool grazing)
 {
     SearchGoalCandidate candidate{cur->ijk, cur->g_score};
     candidate.grazing = grazing;
+    candidate.sight_only = cur->via_occ_inflation;
     if (cur->label == ReachLabel::CERTIFIED)
     {
         if (!certified_found_)
@@ -250,6 +261,7 @@ void ObserveAstar::recordGoalCandidate(LabelSearchNode *cur, bool grazing)
         {
             contaminated_goal_nodes_[cur->ijk] = cur;
             contaminated_goal_candidates_.push_back(candidate);
+            search_counts_.sight_only_goals += candidate.sight_only ? 1 : 0;
         }
     }
 }
@@ -283,6 +295,57 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
         node->parent = parent;
         return node;
     };
+
+    // Occupancy-inflation traversal (setOccInflationTraversal): a cell the
+    // inflation blocks is still passable for the search when it is not
+    // occupied itself, i.e. when a viewing ray passes it.
+    const bool see_through = session_see_through_;
+    auto classify_cell = [&](const openvdb::Coord &c, int inflate_val, bool active) -> TraversalClass
+    {
+        TraversalClass cls = classifyTraversal(c, inflate_val, active);
+        if (see_through && cls == TraversalClass::BLOCKED_OCC)
+        {
+            float logodds = 0.0f;
+            const bool known = map_manager_->query_log_odds_at_index(c, logodds, occ_acc);
+            if (!(known && logodds > 0.0f))
+            {
+                cls = TraversalClass::OCC_INFLATED;
+            }
+        }
+        return cls;
+    };
+
+    // Every viewpoint has an unoccupied straight ray to the target, and the
+    // wall contains it. Linking the start to the target cell at the
+    // non-flyable cost therefore makes every viewpoint reachable by the
+    // search, independent of how the start connects to the target.
+    if (!is_resume && see_through && target_ijk_ != session_start_)
+    {
+        int end_val = 0;
+        const bool end_active = map_manager_->query_is_inflated_at_index(target_ijk_, end_val, inf_acc);
+        auto start_it = state_table_.find(session_start_);
+        LabelSearchNode *start_node =
+            (start_it != state_table_.end())
+                ? start_it->second.open_nodes[labelIndex(ReachLabel::CERTIFIED)]
+                : nullptr;
+        if (start_node != nullptr &&
+            classify_cell(target_ijk_, end_val, end_active) != TraversalClass::BLOCKED_OCC)
+        {
+            const openvdb::Coord d = target_ijk_ - session_start_;
+            const double g0 = std::sqrt(double(d.x() * d.x() + d.y() * d.y() + d.z() * d.z())) *
+                              occ_inflation_cost_mult_ *
+                              std::max(cfg_.soft_frontier_cost_multiplier, 1.0);
+            const int cont_idx = labelIndex(ReachLabel::CONTAMINATED);
+            LabelSearchNode *link_node = make_node(
+                target_ijk_, ReachLabel::CONTAMINATED, g0,
+                g0 + lambda_heu_ * computeHeuristic(target_ijk_, target_ijk_), start_node);
+            link_node->via_occ_inflation = true;
+            DualLabelRecord &end_rec = state_table_[target_ijk_];
+            end_rec.open_nodes[cont_idx] = link_node;
+            end_rec.best_g[cont_idx] = g0;
+            label_open_set_.push(link_node);
+        }
+    }
 
     auto finish_with_best = [&](GoalSearchStopReason reason) -> int
     {
@@ -320,22 +383,31 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
             continue;
         }
         cur_rec.closed[cur_idx] = true;
+        ++(cur->label == ReachLabel::CERTIFIED ? search_counts_.closed_certified
+                                               : search_counts_.closed_contaminated);
 
-        if (is_resume && cur->parent != nullptr)
+        // A state inside the occupancy inflation is passable for the search
+        // (see-through sessions) but the body cannot be there: never a goal.
+        bool cur_occ_inflated = false;
+        if ((is_resume || see_through) && cur->parent != nullptr)
         {
-            // Map may have changed since this node was pushed: a voxel that
-            // is now occ-blocked must not be expanded (or accepted as goal).
+            // On resume the map may have changed since this node was pushed:
+            // a voxel that is now blocked must not be expanded (or accepted
+            // as goal).
             int cur_inflate = 0;
             const bool cur_active =
                 map_manager_->query_is_inflated_at_index(cur->ijk, cur_inflate, inf_acc);
-            if (classifyTraversal(cur->ijk, cur_inflate, cur_active) == TraversalClass::BLOCKED_OCC)
+            const TraversalClass cur_cls = classify_cell(cur->ijk, cur_inflate, cur_active);
+            if (cur_cls == TraversalClass::BLOCKED_OCC)
             {
                 continue;
             }
+            cur_occ_inflated = cur_cls == TraversalClass::OCC_INFLATED;
+            search_counts_.closed_occ_inflated += cur_occ_inflated ? 1 : 0;
         }
 
         bool grazing = false;
-        if (evaluateGoalWithAcc(cur->ijk, occ_acc, shell_acc.get(), grazing))
+        if (!cur_occ_inflated && evaluateGoalWithAcc(cur->ijk, occ_acc, shell_acc.get(), grazing))
         {
             const SearchGoalCandidate probe{cur->ijk, cur->g_score};
             const bool candidate_accepted =
@@ -355,8 +427,20 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
                 std::chrono::duration_cast<std::chrono::duration<double>>(dt).count();
             if (elapsed > budget_s)
             {
+                search_counts_.open_left = label_open_set_.size();
                 return finish_with_best(GoalSearchStopReason::TIME_LIMIT);
             }
+        }
+
+        // View wall: no viewpoint lies beyond it, and neither does any part
+        // of a viewing ray, so the state is closed without being expanded.
+        if (view_wall_.enabled &&
+            view_wall_.outside(map_manager_->get_grid_transform()->indexToWorld(cur->ijk),
+                               target_world_))
+        {
+            ++(cur->label == ReachLabel::CERTIFIED ? search_counts_.wall_certified
+                                                   : search_counts_.wall_contaminated);
+            continue;
         }
 
         // One probe and classification per neighbour; the standoff cost, the
@@ -366,6 +450,7 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
         TraversalClass nbr_cls[27];
         uint32_t blocked_mask = 0;
         uint32_t soft_mask = 0;
+        uint32_t occ_inflated_mask = 0;
         bool near_occupancy = false;
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -383,10 +468,14 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
                     nbr_active[i] = map_manager_->query_is_inflated_at_index(c, nbr_val[i], inf_acc);
                     near_occupancy |=
                         nbr_active[i] && (nbr_val[i] % VDBMap::FRONTIER_INFLATION_DELTA) > 0;
-                    nbr_cls[i] = classifyTraversal(c, nbr_val[i], nbr_active[i]);
+                    nbr_cls[i] = classify_cell(c, nbr_val[i], nbr_active[i]);
                     if (nbr_cls[i] == TraversalClass::BLOCKED_OCC)
                     {
                         blocked_mask |= 1u << i;
+                    }
+                    else if (nbr_cls[i] == TraversalClass::OCC_INFLATED)
+                    {
+                        occ_inflated_mask |= 1u << i;
                     }
                     else if (nbr_cls[i] == TraversalClass::SOFT)
                     {
@@ -422,8 +511,18 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
                     const int inflate_val = nbr_val[i];
                     const bool is_inflated = nbr_active[i];
                     // The step's class is the worst over its target and side cells.
-                    const TraversalClass traversal =
-                        (soft_mask & n26::kSideMask[i]) ? TraversalClass::SOFT : nbr_cls[i];
+                    TraversalClass traversal = nbr_cls[i];
+                    if (occ_inflated_mask & n26::kSideMask[i])
+                    {
+                        traversal = TraversalClass::OCC_INFLATED;
+                    }
+                    else if (traversal != TraversalClass::OCC_INFLATED &&
+                             (soft_mask & n26::kSideMask[i]))
+                    {
+                        traversal = TraversalClass::SOFT;
+                    }
+                    const bool next_via_occ_inflation =
+                        cur->via_occ_inflation || traversal == TraversalClass::OCC_INFLATED;
 
                     const ReachLabel next_label = advanceLabel(cur->label, traversal);
                     if (certified_found_ && next_label == ReachLabel::CONTAMINATED)
@@ -439,6 +538,10 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
                     if (next_label == ReachLabel::CONTAMINATED)
                     {
                         step_cost *= std::max(cfg_.soft_frontier_cost_multiplier, 1.0);
+                    }
+                    if (traversal == TraversalClass::OCC_INFLATED)
+                    {
+                        step_cost *= occ_inflation_cost_mult_;
                     }
 
                     const double tentative_g = cur->g_score + step_cost;
@@ -471,6 +574,7 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
                         nbr_node->f_score = tentative_f;
                         nbr_node->parent = cur;
                     }
+                    nbr_node->via_occ_inflation = next_via_occ_inflation;
                     label_open_set_.push(nbr_node);
                 }
             }

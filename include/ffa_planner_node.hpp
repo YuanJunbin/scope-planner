@@ -325,6 +325,28 @@ private:
     OcclusionAnalyzer occlusion_analyzer_;
     ObserveAstar observe_astar_;
     ConnectAstar connect_astar_;
+
+    // Completeness diagnostic (diag_candidate_exhaust): separate search
+    // instances that run the candidate searches to exhaustion inside a wall
+    // at the sensing range, without touching the planner's own searches.
+    FovAstar diag_fov_astar_;
+    ObserveAstar diag_observe_astar_;
+    bool diag_candidate_exhaust_ = false;
+    double diag_candidate_exhaust_cap_s_ = 3.0;   // time cap of one diagnostic search
+    int diag_candidate_exhaust_max_ = 60;         // hitpoints diagnosed per run
+    // Viewpoint candidate searches (FOV clear and observe). View wall: the
+    // search is confined to the region that can hold a viewpoint of its
+    // target, so it exhausts in bounded time. Occupancy-inflation traversal:
+    // the search enumerates by visibility, also through cells the body cannot
+    // occupy; such candidates are contaminated and ranked last by the cost.
+    bool view_wall_enable_ = true;
+    double view_wall_margin_ = 0.2;               // m beyond the largest viewpoint distance
+    bool occ_inflation_traversal_ = true;
+    double occ_inflation_cost_multiplier_ = 20.0;
+    std::unordered_set<openvdb::Coord, CoordHash> diag_exhaust_done_;
+    void runCandidateExhaustDiag(const openvdb::Vec3d &target_hit,
+                                 const openvdb::Vec3d &search_anchor,
+                                 const openvdb::Coord &search_start_ijk);
     std::unique_ptr<traj_optimizer::TrajOptimizer> traj_optimizer_;
 
     // TF
@@ -469,6 +491,10 @@ private:
 
     int fov_astar_allocate_num_ = 500000;
     double fov_astar_max_search_time_ = 0.1;
+    // Limit while the FOV search has found no certified goal (see
+    // FovAstar::setNoCertifiedSearchTime).
+    double fov_astar_no_certified_search_time_ = 0.5;
+    bool fov_expand_goal_cells_ = true;
     double fov_astar_lambda_heu_ = 2.0;
 
     int observe_astar_allocate_num_ = 500000;

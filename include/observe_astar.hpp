@@ -80,6 +80,35 @@ public:
 
     void setTargetUnknown(const openvdb::Coord &unknown_ijk);
 
+    // Counters of the current search session (search + its resumes).
+    struct SearchCounts
+    {
+        size_t closed_certified = 0;
+        size_t closed_contaminated = 0;
+        // States closed beyond the view wall and not expanded.
+        size_t wall_certified = 0;
+        size_t wall_contaminated = 0;
+        // Closed states inside the occupancy inflation (never goals), and
+        // contaminated goals whose search path crossed it.
+        size_t closed_occ_inflated = 0;
+        size_t sight_only_goals = 0;
+        size_t open_left = 0;
+    };
+    // View wall and occupancy-inflation traversal: same meaning as
+    // FovAstar::setViewWall / setOccInflationTraversal, around the unknown.
+    void setViewWall(bool enable, double margin_m = 0.2)
+    {
+        view_wall_enabled_ = enable;
+        view_wall_margin_ = std::max(margin_m, 0.0);
+    }
+    const ViewWall &getLastViewWall() const { return view_wall_; }
+    void setOccInflationTraversal(bool enable, double cost_mult = 20.0)
+    {
+        occ_inflation_traversal_ = enable;
+        occ_inflation_cost_mult_ = std::max(cost_mult, 1.0);
+    }
+    const SearchCounts &getSearchCounts() const { return search_counts_; }
+
     // Soft standoff: edges leaving a node with any occ-inflated 26-neighbor
     // cost mult x (1 = off). Feasibility/admissibility unchanged.
     void setClearanceSoftCost(double mult) { clearance_soft_cost_mult_ = std::max(mult, 1.0); }
@@ -122,6 +151,8 @@ private:
         double f_score = 0.0;
         double g_score = 0.0;
         LabelSearchNode *parent = nullptr;
+        // The path to this state crossed the occupancy inflation.
+        bool via_occ_inflation = false;
     };
 
     struct DualLabelRecord
@@ -211,6 +242,15 @@ private:
     double anchor_bias_max_multiplier_ = 1.1;
 
     mutable double target_yaw_ = 0.0;
+    bool view_wall_enabled_ = false;
+    double view_wall_margin_ = 0.2;
+    ViewWall view_wall_;  // of the current session
+    bool occ_inflation_traversal_ = false;
+    double occ_inflation_cost_mult_ = 20.0;
+    // The session was started with occupancy-inflation traversal, i.e. its
+    // start is linked to the target cell (see beginSearch).
+    bool session_see_through_ = false;
+    SearchCounts search_counts_;
 
     std::unordered_set<openvdb::Coord, CoordHash> escape_set_;
     double clearance_soft_cost_mult_ = 1.0;
