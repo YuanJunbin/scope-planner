@@ -37,6 +37,7 @@
 #include "fov_astar.hpp"
 #include "occlusion_analyzer.hpp"
 #include "observe_astar.hpp"
+#include "refutation_memory.hpp"
 #include "traj_optimizer/traj_optimizer.hpp"
 
 #include "pid_path_tracker/msg/tracking_point_state.hpp"
@@ -72,23 +73,8 @@ private:
     enum class SubgoalType : uint8_t { ROOT_GOAL, FOV_CLEAR, OBSERVE_UNKNOWN };
     enum class SubgoalStatus : uint8_t { ACTIVE, EXECUTING };
 
-    struct HitpointKey
-    {
-        openvdb::Coord coord{0, 0, 0};
-
-        bool operator==(const HitpointKey &other) const noexcept
-        {
-            return coord == other.coord;
-        }
-    };
-
-    struct HitpointKeyHash
-    {
-        std::size_t operator()(const HitpointKey &key) const noexcept
-        {
-            return CoordHash{}(key.coord);
-        }
-    };
+    using HitpointKey = ffa::HitpointKey;
+    using HitpointKeyHash = ffa::HitpointKeyHash;
 
     std::atomic<GlobalStatus> global_status_{GlobalStatus::IDLE};
     std::atomic<LocalStatus>  local_status_{LocalStatus::IDLE};
@@ -227,7 +213,11 @@ private:
         bool valid = false;
     };
 
-    struct SubgoalNode
+    // The rejection memory of the context (ancestor_hitpoints,
+    // rejected_viewpoint_voxels, exhausted_hitpoints,
+    // pending_no_good_by_hitpoint) and its set operations are the base class,
+    // see refutation_memory.hpp.
+    struct SubgoalNode : ffa::RefutationMemory
     {
         uint64_t node_id = 0;
         SubgoalType type = SubgoalType::ROOT_GOAL;
@@ -269,22 +259,6 @@ private:
         openvdb::Coord guidance_origin_ijk{0, 0, 0};
         openvdb::Vec3d guidance_origin_world{0, 0, 0};
         double active_target_yaw = 0.0;
-        struct PendingNoGood
-        {
-            std::unordered_set<openvdb::Coord, CoordHash> rejected_viewpoint_voxels;
-            std::unordered_set<HitpointKey, HitpointKeyHash> exhausted_hitpoints;
-        };
-
-        std::unordered_set<HitpointKey, HitpointKeyHash> ancestor_hitpoints;
-        // Context-local rejection state. rejected_viewpoint_voxels is Qrej(S):
-        // contaminated viewpoint voxels that cannot be certified as subgoals
-        // under this context. exhausted_hitpoints is Hrej(S). Child contexts
-        // inherit both sets; child-local no-good memory is propagated back only
-        // after its dependency hitpoint has entered the parent Hrej(S).
-        std::unordered_set<openvdb::Coord, CoordHash> rejected_viewpoint_voxels;
-        std::unordered_set<HitpointKey, HitpointKeyHash> exhausted_hitpoints;
-        std::unordered_map<HitpointKey, PendingNoGood, HitpointKeyHash> pending_no_good_by_hitpoint;
-
         bool has_guidance_progress_floor = false;
         openvdb::Vec3d guidance_progress_floor{0, 0, 0};
         bool has_receding_preview_state = false;
@@ -300,6 +274,22 @@ private:
         // leaves U. Viewpoints from which the robot arrived but did not
         // observe it are excluded for this u. Cleared with the execution
         // state; inherited by OBSERVE_UNKNOWN children.
+        // A child that has reached its viewpoint (goal_pos) and now works on
+        // the hit it was created for (anchor_point), which lies on its
+        // parent's guidance, not on its own.
+        bool at_viewpoint_for_anchor = false;
+        // What the parent created this child for: the search start of the
+        // parent's hit (anchor_point) and, for an observe child, the unknown
+        // to resolve. Written once at creation. The active_plan_* fields
+        // and the observe lock are working state: on the way to its
+        // viewpoint the child uses them for the hits on its own guidance,
+        // so its assignment is restored from here on arrival.
+        bool assigned_has_search_start = false;
+        openvdb::Coord assigned_search_start_ijk{0, 0, 0};
+        openvdb::Vec3d assigned_search_start_world{0, 0, 0};
+        bool assigned_has_unknown = false;
+        openvdb::Coord assigned_unknown{0, 0, 0};
+        HitpointKey assigned_unknown_hitpoint;
         bool has_locked_unknown = false;
         openvdb::Coord locked_unknown{0, 0, 0};
         HitpointKey locked_unknown_hitpoint;
@@ -344,6 +334,12 @@ private:
     bool occ_inflation_traversal_ = true;
     double occ_inflation_cost_multiplier_ = 20.0;
     std::unordered_set<openvdb::Coord, CoordHash> diag_exhaust_done_;
+    // Rejection memory of a dropped root node, waiting for the next root
+    // (see resetSubgoalChain). Guarded by refute_state_mtx_.
+    ffa::RefutationMemory carried_root_memory_;
+    bool has_carried_root_memory_ = false;
+    std::unordered_map<uint64_t, std::unordered_map<HitpointKey, int, HitpointKeyHash>>
+        child_failures_by_context_;
     void runCandidateExhaustDiag(const openvdb::Vec3d &target_hit,
                                  const openvdb::Vec3d &search_anchor,
                                  const openvdb::Coord &search_start_ijk);
@@ -486,6 +482,42 @@ private:
     // A* config (loaded from yaml, fed to AstarParams)
     int global_astar_allocate_num_ = 5000000;
     double global_astar_max_search_time_ = 0.0;
+    // Time limit multipliers of the two guidance searches (global thread /
+    // local timer). Doubled each time the search is cut by its limit, back
+    // to 1 on a new goal.
+    std::atomic<double> global_guidance_budget_scale_{1.0};
+    std::atomic<double> subgoal_guidance_budget_scale_{1.0};
+    // Same for the connect search from the plan start to a target whose
+    // guidance is certified to the end.
+    std::atomic<double> goal_connect_budget_scale_{1.0};
+    // Same for the connect searches from the plan start to a certified
+    // observe viewpoint; back to 1 as soon as one of them returns a path.
+    std::atomic<double> observe_connect_budget_scale_{1.0};
+    // What a node does with its guidance when a child subtree is pruned
+    // because the hit it was created for has been cleared.
+    //   false: keep the guidance it had and go on to the next hit on it.
+    //   true : search its guidance again from where the robot is now (the
+    //          root through a global replan).
+    // Each such search follows a cleared hit, so their number is bounded by
+    // what there is to observe.
+    bool replan_guidance_on_hit_cleared_ = false;
+
+    // Slow planning. A plan starts at the lookahead, a point the robot
+    // reaches lookahead_buffer_time_s after the sample; a search that takes
+    // longer than that produces a plan whose start the robot has passed.
+    // A search of the local loop that is cut by its time limit is about to
+    // be repeated with more time: the robot is first braked to rest along
+    // the plan it is executing (the committed braking segment, to S), and
+    // nothing is planned until it is at rest. A plan made from rest cannot
+    // go stale, however long its searches take.
+    bool slow_plan_brake_requested_ = false;
+    bool rest_hold_active_ = false;
+    void requestBrakeForSlowPlanning(const char *why);
+    // Publishes the executing plan braked from the lookahead to its stop
+    // point. False when there is nothing to publish (already at rest, the
+    // plan stops by itself within the braking time, or no usable braking
+    // segment); `why_not` then says which.
+    bool publishBrakeToRest(std::string &why_not);
     double global_astar_lambda_heu_ = 1.0;
     double clearance_soft_cost_multiplier_ = 1.0;
 
@@ -499,6 +531,9 @@ private:
 
     int observe_astar_allocate_num_ = 500000;
     double observe_astar_max_search_time_ = 0.2;
+    // Limit while the observe search has found no candidate (see
+    // ObserveAstar::setNoCandidateSearchTime).
+    double observe_astar_no_candidate_search_time_ = 1.0;
     double observe_astar_lambda_heu_ = 2.0;
 
     int connect_astar_allocate_num_ = 500000;
@@ -596,13 +631,32 @@ private:
     void resetLocalPlanState();
     void resetRefutationState();
     void clearRefutationStateRecursive(SubgoalNode &node);
-    void resetSubgoalChain();
+    // keep_root_memory: carry the root context's rejection memory over to the
+    // root node that is created next. Used when the chain is dropped because
+    // the global planner is replanning for the same goal, so that the replan
+    // and the guidance after it still avoid the hitpoints exhausted so far.
+    void resetSubgoalChain(bool keep_root_memory = false);
     void clearSubgoalVisualization();
     SubgoalNode *ensureRootSubgoal();
     void refreshRootSubgoalGoal();
     bool refreshRootSubgoalGuidance();
-    bool planGuidanceToSubgoal(SubgoalNode &node,
-                               const Eigen::Vector3d &robot_pos);
+    // How a guidance search ended. Only a search that ran its open set empty
+    // proves that no path exists (NO_PATH). One cut by its time limit or by
+    // the node pool decides nothing (UNDECIDED): nothing may be recorded from
+    // it, and it is repeated with a larger time limit.
+    enum class GuidanceOutcome { FOUND, NO_PATH, UNDECIDED };
+    GuidanceOutcome planGuidanceToSubgoal(SubgoalNode &node,
+                                          const Eigen::Vector3d &robot_pos);
+    // Classifies a failed guidance search of `astar` and, if it was cut by
+    // its time limit, doubles `budget_scale` for the next search.
+    GuidanceOutcome classifyGuidanceFailure(const Astar &astar, std::atomic<double> &budget_scale,
+                                            const char *who);
+    // Connect search to a certified-guidance target failed: publish nothing,
+    // double the limit if it was a time cut, report otherwise (placeholder).
+    void holdOnGoalConnectFailure(const SubgoalNode &leaf, const openvdb::Coord &plan_start_ijk,
+                                  const openvdb::Coord &goal_ijk, double conn_ms,
+                                  Astar::SearchFailureReason reason, const char *reason_str,
+                                  int expansions, const char *chain_failure);
     void updateNodeGuidance(SubgoalNode &node,
                             const std::vector<openvdb::Vec3d> &raw_path,
                             const std::vector<openvdb::Vec3d> &short_path);
@@ -624,9 +678,21 @@ private:
                              VisLayer layer);
     SafeEdgeHitResult findFirstSafeEdgeHit(const std::vector<openvdb::Vec3d> &path_world) const;
     bool isHitPointCleared(const openvdb::Vec3d &hit_pt) const;
+    // verify_certified: before anything is published, the path is checked
+    // against the current map (pathCertifiedNow); a path that fails is not
+    // published at all and the caller searches again. Off only for paths
+    // that leave uncertified space on purpose (startup escape) and for
+    // callers that have already checked.
     PublishResult interpolateAndPublishTrajectory(const std::vector<openvdb::Vec3d> &waypoints,
                                                   double start_yaw, double final_yaw,
-                                                  bool allow_optimization = true);
+                                                  bool allow_optimization = true,
+                                                  bool verify_certified = true);
+    // Whether `waypoints` (voxel to voxel) is still clear of every inflated
+    // voxel on the current map, by the rule the certified searches shorten
+    // with. The map may have changed between the search and the publish. A
+    // path whose first point already lies in an inflated voxel is not
+    // judged here (true): the robot is leaving, not entering.
+    bool pathCertifiedNow(const std::vector<openvdb::Vec3d> &waypoints, std::string &why) const;
     PublishResult interpolateAndPublishStitchedTrajectory(
         const std::vector<openvdb::Vec3d> &waypoints,
         size_t split_index,
@@ -870,6 +936,15 @@ private:
                                       const SafeEdgeHitResult &hit);
     void clearActivePlanHitSearchStart(SubgoalNode &node);
     bool isStrictFreeVoxel(const openvdb::Coord &coord) const;
+    // `leaf` is a child that reached its viewpoint and cannot go on with the
+    // hit it was created for. That hit belongs to the parent's context
+    // (Alg. 1: the child returns, Q_rej and H_exh of the hit are the
+    // parent's), so the child is removed and the parent goes on with it.
+    // viewpoint_failed: the observation from the child's viewpoint failed
+    // and no other viewpoint is left - the viewpoint is rejected in the
+    // parent's context and the child's memory handed up. False when `leaf`
+    // is not such a child; when true, `leaf` no longer exists.
+    bool returnChildAtViewpointToParent(SubgoalNode &leaf, bool viewpoint_failed, const char *why);
     openvdb::Coord chooseTargetCentricSearchStart(const openvdb::Vec3d &target_hit,
                                                   const openvdb::Vec3d &search_anchor) const;
     bool selectGoalFromSet(const openvdb::Vec3d &start_world,
@@ -890,14 +965,18 @@ private:
     bool selectLowestCostGoalFromSet(const std::vector<SearchGoalCandidate> &goal_set,
                                      openvdb::Coord &selected_goal_ijk) const;
     HitpointKey canonicalizeHitpoint(const openvdb::Vec3d &hit_pt) const;
-    bool isViewpointRejected(const SubgoalNode &context, const openvdb::Coord &viewpoint_ijk) const;
-    bool markViewpointRejected(SubgoalNode &context, const openvdb::Coord &viewpoint_ijk);
+    // Rejections are recorded under the hitpoint the context was trying to
+    // clear and filter the candidates of that hitpoint only (until the
+    // hitpoint is exhausted in the context).
+    bool isViewpointRejected(const SubgoalNode &context, const openvdb::Coord &viewpoint_ijk,
+                             const HitpointKey &hitpoint) const;
+    bool markViewpointRejected(SubgoalNode &context, const openvdb::Coord &viewpoint_ijk,
+                               const HitpointKey &hitpoint);
     bool markParentViewpointRejected(SubgoalNode &child);
     void markHitpointExhausted(SubgoalNode &leaf,
                                const HitpointKey &hitpoint,
                                const char *reason);
     void stashChildNoGood(SubgoalNode &parent, const SubgoalNode &child);
-    void propagatePendingNoGoodForHitpoint(SubgoalNode &context, const HitpointKey &hitpoint);
     bool isHitpointKeyCleared(const HitpointKey &key) const;
     bool invalidateClearedRejections(SubgoalNode &node);
     bool hasRefutationMemory() const;
@@ -926,6 +1005,22 @@ private:
                                    VisLayer layer,
                                    bool publish_debug_tree,
                                    CandidateSetSnapshot *candidate_snapshot_out = nullptr);
+    // A certified path from the plan start onto a chain of voxels that is
+    // already certified (every pair of consecutive voxels passes the line of
+    // sight of the strict shortener), then along the chain to its end. Only
+    // the short piece from the plan start onto the chain is searched.
+    bool buildPathViaCertifiedChain(const openvdb::Coord &plan_start_ijk,
+                                    const std::vector<openvdb::Coord> &chain,
+                                    std::vector<openvdb::Vec3d> &raw_path_out,
+                                    std::vector<openvdb::Vec3d> &short_path_out,
+                                    double *elapsed_ms_out = nullptr,
+                                    std::string *failure_reason_out = nullptr);
+    // The part of a guidance path that findFirstSafeEdgeHit certified: its
+    // vertices up to the hit and the last voxel before it, or the whole path
+    // when there is no hit. Empty when nothing of it is certified.
+    std::vector<openvdb::Coord> certifiedGuidanceChain(
+        const std::vector<openvdb::Vec3d> &local_guidance_path,
+        const SafeEdgeHitResult &hit) const;
     bool buildCertifiedAccessPath(const openvdb::Vec3d &start_world,
                                   const openvdb::Vec3d &goal_world,
                                   std::vector<openvdb::Vec3d> &raw_path_out,

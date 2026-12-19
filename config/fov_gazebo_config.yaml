@@ -110,6 +110,7 @@
     # Observe A* (occlusion clearing — find viewpoint to observe a single unknown)
     observe_astar_allocate_num:     500000
     observe_astar_max_search_time:  0.1
+    observe_astar_no_candidate_search_time: 1.0   # limit while no candidate of either label is found: lets the wall-bounded search run empty so an unobservable target is declared exhausted (first value, not yet measured)
     observe_astar_lambda_heu:       2.0
 
     # Observe failsafe: arrived at the observe viewpoint (within reach tol,
@@ -129,9 +130,14 @@
     visibility_cell_roi_z: 1.2
 
     # Connect A* (connect robot to selected observation viewpoint)
-    connect_astar_allocate_num:     500000
+    connect_astar_allocate_num:     3000000
     connect_astar_max_search_time:  0.1
     connect_astar_lambda_heu:       1.0
+
+    # When a child subtree is pruned because its hit was cleared:
+    #   false: the node keeps its guidance and goes on to the next hit on it
+    #   true : the node's guidance is searched again from where the robot is
+    replan_guidance_on_hit_cleared: false
 
     # Debug visualization
     vis_debug_tree: true

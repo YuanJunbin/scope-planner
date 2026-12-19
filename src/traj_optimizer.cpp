@@ -2811,8 +2811,6 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
                                     inherited != nullptr ? &join_diag : nullptr);
 }
 
-namespace
-{
 // Braking time warp sigma(t) = t0 + T * brakeWarp(t / T): sigma' = 1 - S(u)
 // with S the quintic smoothstep 6u^5 - 15u^4 + 10u^3, so the curve keeps
 // its position, velocity, acceleration and jerk at t0 and stops (v = a =
@@ -2824,6 +2822,20 @@ double brakeWarp(double u)
     return u - 2.5 * u4 + 3.0 * u4 * u - u4 * u2;
 }
 
+double brakeWarpRate(double u)
+{
+    const double u2 = u * u;
+    return 1.0 - (6.0 * u2 * u2 * u - 15.0 * u2 * u2 + 10.0 * u2 * u);
+}
+
+double brakeWarpRateSlope(double u)
+{
+    const double u2 = u * u;
+    return -(30.0 * u2 * u2 - 60.0 * u2 * u + 30.0 * u2);
+}
+
+namespace
+{
 // u in [0, 1] with brakeWarp(u) = g, for g in [0, 1/2] (brakeWarp is monotone).
 double brakeWarpInverse(double g)
 {

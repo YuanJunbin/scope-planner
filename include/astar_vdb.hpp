@@ -31,6 +31,8 @@
 
 #include <vdb_edt/vdbmap.h>
 
+#include "coord_hash.hpp"
+
 // Search configuration. Field names double as the YAML parameter names in
 // the planner configs (<prefix>_astar_allocate_num, ...).
 struct AstarParams
@@ -39,27 +41,6 @@ struct AstarParams
     double tie_breaker = 1.001;    // multiplier on the heuristic to prefer deeper nodes on ties
     double lambda_heu = 1.0;       // heuristic weight (1.0 = plain A*, >1 = weighted)
     double max_search_time = 0.05; // seconds; <= 0 means unlimited
-};
-
-// 64-bit mixing hash for voxel coordinates. Each component is multiplied by
-// its own large odd constant and rotated to a different lane before the
-// final avalanche, so neighbouring voxels land in unrelated buckets.
-struct CoordHash
-{
-    std::size_t operator()(const openvdb::Coord &c) const noexcept
-    {
-        auto rotl = [](std::uint64_t v, unsigned r) noexcept
-        {
-            return (v << r) | (v >> (64u - r));
-        };
-        std::uint64_t h = static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.x())) * 0x9E3779B97F4A7C15ull;
-        h ^= rotl(static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.y())) * 0xC2B2AE3D27D4EB4Full, 23u);
-        h ^= rotl(static_cast<std::uint64_t>(static_cast<std::uint32_t>(c.z())) * 0x165667B19E3779F9ull, 46u);
-        h ^= h >> 32;
-        h *= 0xD6E8FEB86659FD93ull;
-        h ^= h >> 29;
-        return static_cast<std::size_t>(h);
-    }
 };
 
 class Astar
@@ -105,6 +86,7 @@ public:
     std::vector<openvdb::Coord> getVisited() const;
     double getEarlyTerminateCost() const;
     const char *getLastFailureReasonString() const;
+    SearchFailureReason getLastFailureReason() const { return last_failure_reason_; }
     bool lastSearchTimedOut() const;
     int getLastExpansions() const { return expansions_; }
 
@@ -112,9 +94,17 @@ public:
     double lambda_heu_;
     double max_search_time_;
 
-    // Greedy line-of-sight shortening of the last path (banded inflation
-    // check between anchors, plus the extra blocked voxels).
+    // Greedy shortening of the last path against the cells this search
+    // cannot enter (occupancy inflation and the extra blocked voxels for a
+    // guidance search), with the line of sight of pathShortenStrict: a
+    // shortcut that touches one of their grown cubes is refused.
     void pathShorten(std::vector<openvdb::Vec3d> &sparse_path_out);
+
+    // pathShortenStrict for a given chain of voxels instead of the last
+    // path. Every pair of consecutive voxels must already pass its line of
+    // sight; the output then does too.
+    std::vector<openvdb::Vec3d> shortenCoordsStrict(const std::vector<openvdb::Coord> &nodes) const;
+    double corridorCubeGrowth() const { return corridor_cube_growth_; }
 
     // Greedy shortening of the last path for the optimizer. A shortcut is
     // taken only if its segment stays clear of every inflated voxel cube

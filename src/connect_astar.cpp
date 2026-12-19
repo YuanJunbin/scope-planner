@@ -19,6 +19,24 @@ void ConnectAstar::backtrackToGoalSet(const SearchNode *end_node)
     }
 }
 
+const char *ConnectAstar::goalSetStopStr(GoalSetStop stop)
+{
+    switch (stop)
+    {
+    case GoalSetStop::NONE:
+        return "none";
+    case GoalSetStop::FOUND:
+        return "found";
+    case GoalSetStop::NO_USABLE_GOAL:
+        return "no_usable_goal";
+    case GoalSetStop::TIME_LIMIT:
+        return "time_limit";
+    case GoalSetStop::OPEN_SET_EMPTY:
+        return "open_set_empty";
+    }
+    return "unknown";
+}
+
 int ConnectAstar::searchToGoalSet(const openvdb::Coord &start_ijk,
                                   const std::vector<openvdb::Coord> &goal_set)
 {
@@ -37,6 +55,8 @@ int ConnectAstar::searchToGoalSet(const openvdb::Coord &start_ijk,
     reset();
     state_table_.clear();
     search_nodes_.clear();
+    goal_set_stop_ = GoalSetStop::NO_USABLE_GOAL;
+    goal_set_expansions_ = 0;
 
     if (!map_manager_ || goal_set.empty())
     {
@@ -132,10 +152,12 @@ int ConnectAstar::searchToGoalSet(const openvdb::Coord &start_ijk,
             continue;
         }
         cur_rec.closed = true;
+        ++goal_set_expansions_;
 
         if (cur->ijk == start_ijk)
         {
             backtrackToGoalSet(cur);
+            goal_set_stop_ = GoalSetStop::FOUND;
             return PATH_FOUND;
         }
 
@@ -146,6 +168,7 @@ int ConnectAstar::searchToGoalSet(const openvdb::Coord &start_ijk,
                 std::chrono::duration_cast<std::chrono::duration<double>>(dt).count();
             if (elapsed > max_search_time_)
             {
+                goal_set_stop_ = GoalSetStop::TIME_LIMIT;
                 return PATH_NOT_FOUND;
             }
         }
@@ -242,6 +265,7 @@ int ConnectAstar::searchToGoalSet(const openvdb::Coord &start_ijk,
         }
     }
 
+    goal_set_stop_ = GoalSetStop::OPEN_SET_EMPTY;
     return PATH_NOT_FOUND;
 }
 

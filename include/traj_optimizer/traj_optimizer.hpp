@@ -82,6 +82,16 @@ struct BoundaryState
     std::vector<Eigen::Vector3d> continuation;
 };
 
+// Braking time warp of makeBrakingHead: a plan braked from its time t0 over
+// the duration T is the curve t -> plan(t0 + T * brakeWarp(t / T)), t in
+// [0, T]. It keeps the plan's position, velocity, acceleration and jerk at
+// t0 and is at rest (v = a = j = 0) at t = T, after T / 2 of plan time.
+// brakeWarpRate is the derivative of brakeWarp (1 at 0, 0 at 1) and
+// brakeWarpRateSlope the derivative of that.
+double brakeWarp(double u);
+double brakeWarpRate(double u);
+double brakeWarpRateSlope(double u);
+
 // Corridor head inherited from the plan being executed, for a receding
 // replan whose start lies on that plan: its polytopes from the piece holding
 // the start to its end. The plan's remainder (start -> end, at rest there)

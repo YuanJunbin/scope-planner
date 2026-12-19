@@ -5,6 +5,8 @@
 #include "../include/n26_edge.hpp"
 #include "../include/path_shorten.hpp"
 
+#include <vdb_edt/ray_trace_util.h>
+
 #include <algorithm>
 #include <iostream>
 #include <shared_mutex>
@@ -475,6 +477,25 @@ void Astar::pathShortenStrict(std::vector<openvdb::Vec3d> &sparse_path_out)
     }
 }
 
+std::vector<openvdb::Vec3d> Astar::shortenCoordsStrict(const std::vector<openvdb::Coord> &nodes) const
+{
+    std::vector<openvdb::Vec3d> out;
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const std::vector<openvdb::Coord> sparse = path_shorten::greedy(
+        nodes,
+        [this](const openvdb::Coord &a, const openvdb::Coord &b)
+        {
+            return map_manager_->segment_clear_of_grown_inflated_index(
+                a, b, corridor_cube_growth_ + path_shorten::kTouchPad);
+        });
+    out.reserve(sparse.size());
+    for (const openvdb::Coord &c : sparse)
+    {
+        out.push_back(tf->indexToWorld(c));
+    }
+    return out;
+}
+
 void Astar::pathShorten(std::vector<openvdb::Vec3d> &sparse_path_out)
 {
     if (path_nodes_.size() < 2)
@@ -483,61 +504,31 @@ void Astar::pathShorten(std::vector<openvdb::Vec3d> &sparse_path_out)
     }
 
     const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
-    const std::vector<openvdb::Coord> &dense = path_nodes_;
+    const double growth =
+        (corridor_cube_growth_ + path_shorten::kTouchPad) / tf->voxelSize()[0];
 
-    // A segment is rejected when any extra blocked voxel lies within 0.75
-    // voxels of it (endpoints excluded).
-    const auto segmentTouchesExtraBlocked = [this](const openvdb::Coord &a,
-                                                   const openvdb::Coord &b) -> bool
-    {
-        if (extra_blocked_voxels_.empty())
-        {
-            return false;
-        }
-        const openvdb::Vec3d av(a.x(), a.y(), a.z());
-        const openvdb::Vec3d bv(b.x(), b.y(), b.z());
-        const openvdb::Vec3d ab = bv - av;
-        const double len2 = ab.lengthSqr();
-        for (const openvdb::Coord &blocked : extra_blocked_voxels_)
-        {
-            if (blocked == a || blocked == b)
-            {
-                continue;
-            }
-            const openvdb::Vec3d cv(blocked.x(), blocked.y(), blocked.z());
-            double t = 0.0;
-            if (len2 > 1.0e-9)
-            {
-                t = std::clamp((cv - av).dot(ab) / len2, 0.0, 1.0);
-            }
-            const openvdb::Vec3d closest = av + ab * t;
-            if ((cv - closest).lengthSqr() <= 0.75 * 0.75)
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-
+    // Same line of sight as pathShortenStrict, against the cells this search
+    // itself cannot enter (isBlocked: occupancy inflation and the extra
+    // blocked voxels for a guidance search). Frontier inflation is not in
+    // that set, so the guidance still crosses it; but a shortcut can no
+    // longer restore a diagonal the pinch rule refused, by slipping through
+    // an edge or a vertex that blocked cubes share.
     std::vector<openvdb::Coord> sparse;
-    openvdb::Coord anchor = dense.front();
-    sparse.push_back(anchor);
-
-    const size_t last = dense.size() - 1;
-    for (size_t i = 1; i <= last; ++i)
     {
-        const bool clear = map_manager_->ray_inflated_clear_index_banded(anchor, dense[i]) &&
-                           !segmentTouchesExtraBlocked(anchor, dense[i]);
-        if (!clear)
+        std::shared_lock<std::shared_mutex> map_lock(map_manager_->get_map_mutex());
+        openvdb::Int32Grid::ConstAccessor inf_acc = map_manager_->get_inflated_accessor();
+        const auto blocked = [&](const openvdb::Coord &c)
         {
-            // Line of sight broke: the previous voxel becomes the next anchor.
-            anchor = dense[i - 1];
-            sparse.push_back(anchor);
-        }
-        if (i == last)
-        {
-            sparse.push_back(dense[i]);
-        }
+            int inflate_val = 0;
+            const bool active = map_manager_->query_is_inflated_at_index(c, inflate_val, inf_acc);
+            return isBlocked(c, inflate_val, active);
+        };
+        sparse = path_shorten::greedy(
+            path_nodes_,
+            [&](const openvdb::Coord &a, const openvdb::Coord &b)
+            {
+                return ffa::segmentClearOfGrownCubes(a, b, growth, blocked);
+            });
     }
 
     sparse_path_out.clear();

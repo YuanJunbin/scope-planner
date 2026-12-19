@@ -425,7 +425,13 @@ int ObserveAstar::runBudget(double budget_s, bool is_resume)
             const auto dt = std::chrono::steady_clock::now() - t0;
             const double elapsed =
                 std::chrono::duration_cast<std::chrono::duration<double>>(dt).count();
-            if (elapsed > budget_s)
+            const bool no_candidate = certified_goal_candidates_.empty() &&
+                                      contaminated_goal_candidates_.empty();
+            const double time_limit =
+                (!is_resume && no_candidate)
+                    ? std::max(budget_s, no_candidate_search_time_)
+                    : budget_s;
+            if (elapsed > time_limit)
             {
                 search_counts_.open_left = label_open_set_.size();
                 return finish_with_best(GoalSearchStopReason::TIME_LIMIT);

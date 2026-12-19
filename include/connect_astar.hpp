@@ -29,6 +29,22 @@ public:
     int searchToGoalSet(const openvdb::Coord &start_pt,
                         const std::vector<GoalSeed> &goal_seeds);
 
+    // How the last searchToGoalSet ended. A search cut by its time limit
+    // concludes nothing about the map; OPEN_SET_EMPTY means every voxel the
+    // goals connect to through uninflated space was expanded without meeting
+    // the start; NO_USABLE_GOAL means no goal could be seeded.
+    enum class GoalSetStop
+    {
+        NONE = 0,
+        FOUND,
+        NO_USABLE_GOAL,
+        TIME_LIMIT,
+        OPEN_SET_EMPTY
+    };
+    GoalSetStop getLastGoalSetStop() const { return goal_set_stop_; }
+    int getLastGoalSetExpansions() const { return goal_set_expansions_; }
+    static const char *goalSetStopStr(GoalSetStop stop);
+
 protected:
     bool isBlocked(const openvdb::Coord &coord, int inflate_val, bool is_active) const override;
 
@@ -52,4 +68,6 @@ private:
 
     std::unordered_map<openvdb::Coord, SearchRecord, CoordHash> state_table_;
     std::vector<std::unique_ptr<SearchNode>> search_nodes_;
+    GoalSetStop goal_set_stop_ = GoalSetStop::NONE;
+    int goal_set_expansions_ = 0;
 };

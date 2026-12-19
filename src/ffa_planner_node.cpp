@@ -3,6 +3,8 @@
 
 #include "../include/ffa_planner_node.hpp"
 #include "../include/certified_diag.hpp"
+#include "../include/guidance_hit.hpp"
+#include "../include/path_shorten.hpp"
 #include <vdb_edt/ray_trace_util.h>
 #include "../include/vis_tools.hpp"
 #include "../include/visibility_cell_builder.hpp"
@@ -215,6 +217,8 @@ void FFAPlannerNode::initialize()
     // its wall and traversal mode are fixed. The FOV search also serves the
     // preview plan and sets them per call (buildTargetCentricFovPlan).
     observe_astar_.setViewWall(view_wall_enable_, view_wall_margin_);
+    // Without the wall the search domain is unbounded and cannot run empty.
+    observe_astar_.setNoCandidateSearchTime(view_wall_enable_ ? observe_astar_no_candidate_search_time_ : 0.0);
     observe_astar_.setOccInflationTraversal(occ_inflation_traversal_, occ_inflation_cost_multiplier_);
     RCLCPP_INFO(node_handle_->get_logger(),
                 "[Init] viewpoint search: view wall %s (margin %.2f m), occupancy-inflation traversal %s (cost x%.1f), goal cells %s",
@@ -271,6 +275,10 @@ void FFAPlannerNode::initialize()
     fov_astar_.setCorridorCubeGrowth(cube_growth);
     observe_astar_.setCorridorCubeGrowth(cube_growth);
     connect_astar_.setCorridorCubeGrowth(cube_growth);
+    // The guidance shortcuts use the same line of sight, against occupancy
+    // inflation only.
+    global_astar_.setCorridorCubeGrowth(cube_growth);
+    subgoal_guidance_astar_.setCorridorCubeGrowth(cube_growth);
 
     occlusion_analyzer_.initialize(node_handle_, map_manager_, fov_cfg_, world_frame_id_);
 
@@ -517,10 +525,12 @@ void FFAPlannerNode::setup_parameters()
 
     param_set("observe_astar_allocate_num", 500000, observe_astar_allocate_num_);
     param_set("observe_astar_max_search_time", 0.2, observe_astar_max_search_time_);
+    param_set("observe_astar_no_candidate_search_time", 1.0, observe_astar_no_candidate_search_time_);
     param_set("observe_astar_lambda_heu", 2.0, observe_astar_lambda_heu_);
 
     param_set("connect_astar_allocate_num", 500000, connect_astar_allocate_num_);
     param_set("connect_astar_max_search_time", 0.2, connect_astar_max_search_time_);
+    param_set("replan_guidance_on_hit_cleared", false, replan_guidance_on_hit_cleared_);
     param_set("connect_astar_lambda_heu", 1.0, connect_astar_lambda_heu_);
     param_set("preview_connect_max_search_time", 0.05, preview_connect_max_search_time_);
 
@@ -642,11 +652,20 @@ void FFAPlannerNode::resetLocalPlanState()
     // first plan after each reset allows frontier-traversal near start.
     resetSubgoalChain();
     resetRefutationState();
+    global_guidance_budget_scale_.store(1.0);
+    subgoal_guidance_budget_scale_.store(1.0);
+    goal_connect_budget_scale_.store(1.0);
+    observe_connect_budget_scale_.store(1.0);
+    slow_plan_brake_requested_ = false;
+    rest_hold_active_ = false;
 }
 
 void FFAPlannerNode::resetRefutationState()
 {
     std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
+    child_failures_by_context_.clear();
+    carried_root_memory_ = ffa::RefutationMemory{};
+    has_carried_root_memory_ = false;
     if (root_subgoal_)
     {
         clearRefutationStateRecursive(*root_subgoal_);
@@ -655,20 +674,29 @@ void FFAPlannerNode::resetRefutationState()
 
 void FFAPlannerNode::clearRefutationStateRecursive(SubgoalNode &node)
 {
-    node.rejected_viewpoint_voxels.clear();
-    node.exhausted_hitpoints.clear();
-    node.pending_no_good_by_hitpoint.clear();
+    node.clearRejections();
     if (node.child)
     {
         clearRefutationStateRecursive(*node.child);
     }
 }
 
-void FFAPlannerNode::resetSubgoalChain()
+void FFAPlannerNode::resetSubgoalChain(bool keep_root_memory)
 {
     std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
+    if (!keep_root_memory)
+    {
+        carried_root_memory_ = ffa::RefutationMemory{};
+        has_carried_root_memory_ = false;
+    }
+    else if (root_subgoal_ && root_subgoal_->hasRejections())
+    {
+        carried_root_memory_ = static_cast<const ffa::RefutationMemory &>(*root_subgoal_);
+        has_carried_root_memory_ = true;
+    }
     root_subgoal_.reset();
     next_subgoal_id_ = 1;
+    child_failures_by_context_.clear(); // node ids restart, so do the counts
     clearSubgoalVisualization();
 }
 
@@ -682,6 +710,12 @@ FFAPlannerNode::SubgoalNode *FFAPlannerNode::ensureRootSubgoal()
         root_subgoal_->node_id = next_subgoal_id_++;
         root_subgoal_->type = SubgoalType::ROOT_GOAL;
         root_subgoal_->status = SubgoalStatus::ACTIVE;
+        if (has_carried_root_memory_)
+        {
+            static_cast<ffa::RefutationMemory &>(*root_subgoal_) = std::move(carried_root_memory_);
+            carried_root_memory_ = ffa::RefutationMemory{};
+            has_carried_root_memory_ = false;
+        }
     }
 
     return root_subgoal_.get();
@@ -712,17 +746,98 @@ bool FFAPlannerNode::refreshRootSubgoalGuidance()
     return true;
 }
 
-bool FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
-                                           const Eigen::Vector3d &robot_pos)
+// The guidance of `leaf` is certified all the way to its target, yet the
+// connect search from the plan start did not return a path to that target.
+// Nothing is published; the robot stays on what it has committed to and the
+// search is repeated on the next tick.
+//   - cut by its time limit: nothing is concluded, the next search of this
+//     kind gets twice the time;
+//   - anything else (in particular an open set that ran empty): the certified
+//     region no longer connects the plan start to a target that was reached
+//     through it. That contradicts the map model.
+// PLACEHOLDER for the second case: it is only reported and retried. It
+// belongs with the handling of certified voxels that turn uncertified.
+void FFAPlannerNode::holdOnGoalConnectFailure(const SubgoalNode &leaf,
+                                              const openvdb::Coord &plan_start_ijk,
+                                              const openvdb::Coord &goal_ijk,
+                                              double conn_ms,
+                                              Astar::SearchFailureReason reason,
+                                              const char *reason_str,
+                                              int expansions,
+                                              const char *chain_failure)
+{
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const openvdb::Vec3d start_w = tf->indexToWorld(plan_start_ijk);
+    const openvdb::Vec3d goal_w = tf->indexToWorld(goal_ijk);
+
+    if (reason == Astar::SearchFailureReason::TIME_LIMIT)
+    {
+        const double scale = std::min(goal_connect_budget_scale_.load() * 2.0, 1024.0);
+        goal_connect_budget_scale_.store(scale);
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Local] Connect search from [%.2f, %.2f, %.2f] to the target [%.2f, %.2f, %.2f] of %s "
+                    "node %llu cut by its time limit (%.1f ms, %d expansions), and the certified guidance "
+                    "could not be joined (%s): nothing is concluded and nothing is published; the next "
+                    "search gets %.2f s",
+                    start_w.x(), start_w.y(), start_w.z(), goal_w.x(), goal_w.y(), goal_w.z(),
+                    subgoalTypeStr(leaf.type), static_cast<unsigned long long>(leaf.node_id),
+                    conn_ms, expansions, chain_failure,
+                    connect_astar_max_search_time_ * scale);
+        requestBrakeForSlowPlanning("connect search to the target cut by its time limit");
+        return;
+    }
+
+    RCLCPP_ERROR_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 2000,
+                          "[Local][Anomaly] No certified path from the plan start [%.2f, %.2f, %.2f] "
+                          "(strict-free %d) to the target [%.2f, %.2f, %.2f] (strict-free %d) of %s node "
+                          "%llu, although its guidance is certified to the end | connect %s, %.1f ms, %d "
+                          "expansions | joining the certified guidance: %s | nothing is published; "
+                          "holding and searching again",
+                          start_w.x(), start_w.y(), start_w.z(), isStrictFreeVoxel(plan_start_ijk) ? 1 : 0,
+                          goal_w.x(), goal_w.y(), goal_w.z(), isStrictFreeVoxel(goal_ijk) ? 1 : 0,
+                          subgoalTypeStr(leaf.type), static_cast<unsigned long long>(leaf.node_id),
+                          reason_str, conn_ms, expansions, chain_failure);
+}
+
+FFAPlannerNode::GuidanceOutcome FFAPlannerNode::classifyGuidanceFailure(
+    const Astar &astar, std::atomic<double> &budget_scale, const char *who)
+{
+    const Astar::SearchFailureReason reason = astar.getLastFailureReason();
+    if (reason == Astar::SearchFailureReason::OPEN_SET_EMPTY)
+    {
+        return GuidanceOutcome::NO_PATH;
+    }
+    if (reason == Astar::SearchFailureReason::TIME_LIMIT)
+    {
+        const double scale = std::min(budget_scale.load() * 2.0, 1024.0);
+        budget_scale.store(scale);
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[%s] Guidance search cut by its time limit after %d expansions: nothing is "
+                    "concluded from it; the next search gets %.1f s",
+                    who, astar.getLastExpansions(), global_astar_max_search_time_ * scale);
+    }
+    else
+    {
+        RCLCPP_ERROR(node_handle_->get_logger(),
+                     "[%s] Guidance search stopped without a result (%s, %d expansions): nothing is "
+                     "concluded from it",
+                     who, astar.getLastFailureReasonString(), astar.getLastExpansions());
+    }
+    return GuidanceOutcome::UNDECIDED;
+}
+
+FFAPlannerNode::GuidanceOutcome FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
+                                                                      const Eigen::Vector3d &robot_pos)
 {
     openvdb::math::Transform::ConstPtr grid_tf = map_manager_->get_grid_transform();
     openvdb::Coord start_ijk = openvdb::Coord::round(
         grid_tf->worldToIndex(openvdb::Vec3d(robot_pos.x(), robot_pos.y(), robot_pos.z())));
-    // Subgoal guidance anchors at the frozen creation-time lookahead (shared
-    // down the subtree), NOT the parent's a(h): a boundary-hugging origin
-    // makes the child's first march step re-hit the same frontier pocket and
-    // chain grandchildren (take-025 class). Falls back to the live plan
-    // start when the frozen origin was invalidated by map updates.
+    // Subgoal guidance starts at the node's own creation-time lookahead (or
+    // the start of its last blocked replan), NOT the parent's a(h): a
+    // boundary-hugging origin makes the child's first march step re-hit the
+    // same frontier pocket and chain grandchildren (take-025 class). Falls
+    // back to the live plan start when that origin was invalidated by map
+    // updates.
     if (node.has_guidance_origin &&
         isStrictFreeVoxel(node.guidance_origin_ijk))
     {
@@ -730,10 +845,36 @@ bool FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
     }
     openvdb::Coord goal_ijk = openvdb::Coord::round(grid_tf->worldToIndex(node.goal_pos));
 
+    // Same pre-check as the global guidance: a target voxel inside occupied
+    // inflation is not part of G_opt, so no path to it exists, and the search
+    // would flood the space around it without ever running empty. A viewpoint
+    // chosen while its surroundings were unknown ends up here once the
+    // surface next to it has been observed.
+    {
+        int goal_inflate_val = 0;
+        const bool goal_active = map_manager_->query_is_inflated_at_index(goal_ijk, goal_inflate_val);
+        if (goal_active && (goal_inflate_val % VDBMap::FRONTIER_INFLATION_DELTA) > 0)
+        {
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[Subgoal] Target [%.2f, %.2f, %.2f] of node %llu lies inside occupied inflation: "
+                        "no guidance path exists",
+                        node.goal_pos.x(), node.goal_pos.y(), node.goal_pos.z(),
+                        static_cast<unsigned long long>(node.node_id));
+            node.guidance_path_raw.clear();
+            node.guidance_path_short.clear();
+            return GuidanceOutcome::NO_PATH;
+        }
+    }
+
     auto blocked = buildGuidanceBlockedSet(node);
     blocked.erase(start_ijk);
     subgoal_guidance_astar_.setExtraBlockedVoxels(blocked);
     subgoal_guidance_astar_.reset();
+    if (global_astar_max_search_time_ > 0.0)
+    {
+        subgoal_guidance_astar_.max_search_time_ =
+            global_astar_max_search_time_ * subgoal_guidance_budget_scale_.load();
+    }
     const auto sg_t0 = std::chrono::steady_clock::now();
     const int sg_result = subgoal_guidance_astar_.search(start_ijk, goal_ijk);
     if (diag_candidate_exhaust_)
@@ -754,10 +895,16 @@ bool FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
     }
     if (sg_result != Astar::PATH_FOUND)
     {
+        const GuidanceOutcome outcome =
+            classifyGuidanceFailure(subgoal_guidance_astar_, subgoal_guidance_budget_scale_, "Subgoal");
+        if (outcome == GuidanceOutcome::UNDECIDED)
+        {
+            requestBrakeForSlowPlanning("subgoal guidance search cut by its time limit");
+        }
         subgoal_guidance_astar_.clearExtraBlockedVoxels();
         node.guidance_path_raw.clear();
         node.guidance_path_short.clear();
-        return false;
+        return outcome;
     }
 
     std::vector<openvdb::Vec3d> raw = subgoal_guidance_astar_.getPathAstar();
@@ -780,7 +927,7 @@ bool FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
         tree_mk.header.stamp = node_handle_->now();
         publishDebugTreeVis(tree_mk, DebugTreeKind::GUIDANCE, VisLayer::SUBGOAL);
     }
-    return true;
+    return GuidanceOutcome::FOUND;
 }
 
 void FFAPlannerNode::updateNodeGuidance(SubgoalNode &node,
@@ -809,6 +956,7 @@ void FFAPlannerNode::clearNodeExecutionState(SubgoalNode &node)
     node.next_anchor_progress = PreviewProgressWindow{};
     node.last_anchor_hitpoint = HitpointKey{};
     node.has_last_anchor_hitpoint = false;
+    node.at_viewpoint_for_anchor = false;
     releaseObserveLock(node);
     deactivateStitchMonitoring();
 }
@@ -863,15 +1011,39 @@ FFAPlannerNode::SubgoalNode *FFAPlannerNode::createOrUpdateChildSubgoal(
     child->anchor_point = anchor_point;
     child->goal_pos = goal_pos;
     child->goal_yaw = goal_yaw;
-    child->ancestor_hitpoints = parent.ancestor_hitpoints;
-    child->ancestor_hitpoints.insert(canonicalizeHitpoint(anchor_point));
     {
-        std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-        child->rejected_viewpoint_voxels = parent.rejected_viewpoint_voxels;
-        child->exhausted_hitpoints = parent.exhausted_hitpoints;
-        child->pending_no_good_by_hitpoint.clear();
+        const HitpointKey anchor = canonicalizeHitpoint(anchor_point);
+        std::size_t held_viewpoints = 0;
+        std::size_t held_hitpoints = 0;
+        {
+            std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
+            const auto held = parent.pending_no_good_by_hitpoint.find(anchor);
+            if (held != parent.pending_no_good_by_hitpoint.end())
+            {
+                held_viewpoints = held->second.rejected_viewpoint_voxels.size();
+                held_hitpoints = held->second.exhausted_hitpoints.size();
+            }
+            child->inheritFrom(parent, anchor);
+        }
+        if (held_viewpoints + held_hitpoints > 0)
+        {
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[Refute] Child node %llu for hitpoint [%d,%d,%d] of context node %llu starts with "
+                        "what was found for that hitpoint before: %zu rejected viewpoints, %zu exhausted "
+                        "hitpoints",
+                        static_cast<unsigned long long>(child->node_id),
+                        anchor.coord.x(), anchor.coord.y(), anchor.coord.z(),
+                        static_cast<unsigned long long>(parent.node_id),
+                        held_viewpoints, held_hitpoints);
+        }
     }
     clearNodeExecutionState(*child);
+    child->assigned_has_search_start = false;
+    child->assigned_search_start_ijk = openvdb::Coord(0, 0, 0);
+    child->assigned_search_start_world = openvdb::Vec3d(0, 0, 0);
+    child->assigned_has_unknown = false;
+    child->assigned_unknown = openvdb::Coord(0, 0, 0);
+    child->assigned_unknown_hitpoint = HitpointKey{};
     child->has_certified_guidance_start = false;
     child->certified_guidance_start_ijk = openvdb::Coord(0, 0, 0);
     child->certified_guidance_start_world = openvdb::Vec3d(0, 0, 0);
@@ -1131,20 +1303,6 @@ void FFAPlannerNode::globalPlannerLoop()
         // already been consumed above).
         Eigen::Vector3d start_pos;
         double start_yaw = 0.0;
-        std::optional<openvdb::Vec3d> cached_root_guidance_start;
-        std::optional<openvdb::Coord> cached_root_guidance_start_ijk;
-        if (!new_goal)
-        {
-            std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-            if (root_subgoal_ &&
-                root_subgoal_->has_certified_guidance_start)
-            {
-                cached_root_guidance_start_ijk =
-                    root_subgoal_->certified_guidance_start_ijk;
-                cached_root_guidance_start =
-                    root_subgoal_->certified_guidance_start_world;
-            }
-        }
         if (start_override)
         {
             openvdb::math::Transform::ConstPtr grid_tf = map_manager_->get_grid_transform();
@@ -1155,19 +1313,12 @@ void FFAPlannerNode::globalPlannerLoop()
                         start_override->x(), start_override->y(), start_override->z(),
                         start_pos.x(), start_pos.y(), start_pos.z());
         }
-        else if (cached_root_guidance_start &&
-                 cached_root_guidance_start_ijk &&
-                 isStrictFreeVoxel(*cached_root_guidance_start_ijk))
-        {
-            const openvdb::Vec3d start_world = *cached_root_guidance_start;
-            start_pos = Eigen::Vector3d(start_world.x(), start_world.y(), start_world.z());
-            RCLCPP_INFO(node_handle_->get_logger(),
-                        "[Global] Using cached certified a(h) as root replan start "
-                        "[%.2f, %.2f, %.2f]",
-                        start_pos.x(), start_pos.y(), start_pos.z());
-        }
         else
         {
+            // From where the robot is (the plan start), not from the a(h) of
+            // an earlier hit: the robot may have left that point long ago,
+            // and guidance that does not start at the robot cannot be
+            // followed from it.
             LookaheadState global_start_la;
             if (!getPlanStartState(start_pos, start_yaw, &global_start_la))
             {
@@ -1239,23 +1390,55 @@ void FFAPlannerNode::globalPlannerLoop()
             std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
             if (root_subgoal_)
             {
-                for (const HitpointKey &hitpoint : root_subgoal_->exhausted_hitpoints)
-                {
-                    blocked.insert(hitpoint.coord);
-                }
+                blocked = root_subgoal_->exhaustedBlockedSet();
+            }
+            else if (has_carried_root_memory_)
+            {
+                blocked = carried_root_memory_.exhaustedBlockedSet();
             }
         }
         blocked.erase(s_ijk);
+        if (!blocked.empty())
+        {
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[Global] Guidance avoids %zu exhausted hitpoint voxels of the root context",
+                        blocked.size());
+        }
         global_astar_.setExtraBlockedVoxels(blocked);
-        global_astar_.reset();
 
-        auto t0 = std::chrono::steady_clock::now();
-        int result = global_astar_.search(s_ijk, g_ijk);
-        double elapsed_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t0)
-                                .count();
+        // A search cut by its time limit decides nothing. Repeat it with a
+        // doubled limit until it finds a path or runs its open set empty
+        // (unless a new goal arrives meanwhile).
+        int result = Astar::PATH_NOT_FOUND;
+        double elapsed_ms = 0.0;
+        GuidanceOutcome outcome = GuidanceOutcome::UNDECIDED;
+        while (true)
+        {
+            global_astar_.reset();
+            if (global_astar_max_search_time_ > 0.0)
+            {
+                global_astar_.max_search_time_ =
+                    global_astar_max_search_time_ * global_guidance_budget_scale_.load();
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            result = global_astar_.search(s_ijk, g_ijk);
+            elapsed_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+            if (result == Astar::PATH_FOUND)
+            {
+                outcome = GuidanceOutcome::FOUND;
+                break;
+            }
+            outcome = classifyGuidanceFailure(global_astar_, global_guidance_budget_scale_, "Global");
+            if (outcome != GuidanceOutcome::UNDECIDED || !global_astar_.lastSearchTimedOut() ||
+                shutdown_.load() || has_new_goal_.load())
+            {
+                break;
+            }
+        }
 
-        if (result == Astar::PATH_FOUND)
+        if (outcome == GuidanceOutcome::FOUND)
         {
             std::vector<openvdb::Vec3d> raw = global_astar_.getPathAstar();
             std::vector<openvdb::Vec3d> shortened;
@@ -1300,6 +1483,22 @@ void FFAPlannerNode::globalPlannerLoop()
                 auto tree_mk = global_astar_.getDebugTreeMarker(world_frame_id_);
                 tree_mk.header.stamp = node_handle_->now();
                 publishDebugTreeVis(tree_mk, DebugTreeKind::GUIDANCE, VisLayer::ROOT);
+            }
+        }
+        else if (outcome == GuidanceOutcome::UNDECIDED)
+        {
+            // Not a proof that the goal is unreachable, so it is not reported
+            // as one. The search is requested again; a new goal takes over.
+            global_astar_.clearExtraBlockedVoxels();
+            global_status_.store(GlobalStatus::IDLE);
+            if (!shutdown_.load() && !has_new_goal_.load())
+            {
+                RCLCPP_ERROR(node_handle_->get_logger(),
+                             "[Global] Guidance search undecided (%s, %.1f ms); the goal is NOT "
+                             "reported unreachable, searching again in 2 s",
+                             global_astar_.getLastFailureReasonString(), elapsed_ms);
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                need_global_replan_.store(true);
             }
         }
         else
@@ -1351,7 +1550,10 @@ void FFAPlannerNode::localTimerCallback()
         if (gs != GlobalStatus::READY)
         {
             local_status_.store(LocalStatus::IDLE);
-            resetSubgoalChain();
+            // The goal is unchanged here (a new goal resets the chain and the
+            // rejection memory in its own handler), so what the root context
+            // has refuted so far stays valid for the replan.
+            resetSubgoalChain(true);
             RCLCPP_INFO(node_handle_->get_logger(),
                         "[Local] NAVIGATING -> IDLE (guidance path lost, Global: %s)",
                         globalStatusStr(gs));
@@ -1393,6 +1595,7 @@ void FFAPlannerNode::localTimerCallback()
         // collected while flying the chain has already cleared that
         // anchor, the child and everything below it become redundant and
         // we should immediately fall back to the parent for replanning.
+        bool root_replan_requested = false;
         if (root_subgoal_)
         {
             SubgoalNode *node = root_subgoal_.get();
@@ -1412,15 +1615,46 @@ void FFAPlannerNode::localTimerCallback()
                                 subgoalTypeStr(node->type));
                     {
                         std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-                        node->pending_no_good_by_hitpoint.erase(canonicalizeHitpoint(child->anchor_point));
+                        node->dropPending(canonicalizeHitpoint(child->anchor_point));
                     }
                     pruneSubgoalChildren(*node);
                     clearNodeExecutionState(*node);
                     occlusion_analyzer_.reset();
+                    if (replan_guidance_on_hit_cleared_)
+                    {
+                        // The subtree may have carried the robot far from the
+                        // guidance this node had: search it again from where
+                        // the robot is now. What the node has refuted so far
+                        // is kept; it is filed by hitpoint, not by guidance.
+                        RCLCPP_INFO(node_handle_->get_logger(),
+                                    "[Subgoal] Hit cleared under %s node %llu: searching its guidance "
+                                    "again from the robot (replan_guidance_on_hit_cleared)",
+                                    subgoalTypeStr(node->type),
+                                    static_cast<unsigned long long>(node->node_id));
+                        node->has_guidance_progress_floor = false;
+                        node->guidance_progress_floor = openvdb::Vec3d(0, 0, 0);
+                        if (node->type == SubgoalType::ROOT_GOAL)
+                        {
+                            need_global_replan_.store(true);
+                            wakeGlobalPlanner();
+                            root_replan_requested = true;
+                        }
+                        else
+                        {
+                            node->has_guidance_origin = false;
+                            node->guidance_path_raw.clear();
+                            node->guidance_path_short.clear();
+                        }
+                    }
                     break;
                 }
                 node = child;
             }
+        }
+        if (root_replan_requested)
+        {
+            // Nothing is planned on the guidance that is being replaced.
+            break;
         }
 
         // Dependency-triggered invalidation of the rejection memory: walk the
@@ -1471,6 +1705,39 @@ void FFAPlannerNode::localTimerCallback()
         if (!getPlanStartWithCommitment(plan_start_pos, plan_start_yaw))
         {
             break;
+        }
+
+        // Slow planning (see rest_hold_active_): brake once, then plan
+        // nothing until the lookahead is at rest.
+        if (slow_plan_brake_requested_)
+        {
+            slow_plan_brake_requested_ = false;
+            rest_hold_active_ = true;
+            std::string why_not;
+            if (!publishBrakeToRest(why_not))
+            {
+                RCLCPP_INFO(node_handle_->get_logger(),
+                            "[Brake] No braking trajectory published (%s); planning resumes when the "
+                            "robot is at rest",
+                            why_not.c_str());
+            }
+        }
+        if (rest_hold_active_)
+        {
+            const LookaheadState &la = plan_start_lookahead_;
+            constexpr double kRestSpeed = 0.05;  // m/s
+            if (la.valid && !la.at_end && la.vel.norm() > kRestSpeed)
+            {
+                RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
+                                     "[Brake] Waiting for the robot to come to rest before planning "
+                                     "(lookahead at %.2f m/s)",
+                                     la.vel.norm());
+                break;
+            }
+            rest_hold_active_ = false;
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[Brake] At rest at [%.2f, %.2f, %.2f]: planning from here",
+                        plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z());
         }
 
         if (startup_escape_traj_active_)
@@ -1525,7 +1792,15 @@ void FFAPlannerNode::localTimerCallback()
         if (leaf->type != SubgoalType::ROOT_GOAL &&
             (leaf->guidance_path_raw.empty() || leaf->guidance_path_short.empty()))
         {
-            if (!planGuidanceToSubgoal(*leaf, effective_plan_start_pos))
+            const GuidanceOutcome leaf_guidance =
+                planGuidanceToSubgoal(*leaf, effective_plan_start_pos);
+            if (leaf_guidance == GuidanceOutcome::UNDECIDED)
+            {
+                // Incomplete tick: the node stays and its guidance is
+                // searched again on the next tick.
+                break;
+            }
+            if (leaf_guidance == GuidanceOutcome::NO_PATH)
             {
                 RCLCPP_WARN(node_handle_->get_logger(),
                             "[Subgoal] Leaf node %llu has no valid optimistic guidance, pruning it and returning to parent",
@@ -1747,7 +2022,14 @@ void FFAPlannerNode::localTimerCallback()
                                                              subgoal_guidance_start.z());
                 leaf->guidance_origin_ijk = openvdb::Coord::round(
                     map_manager_->get_grid_transform()->worldToIndex(leaf->guidance_origin_world));
-                if (!planGuidanceToSubgoal(*leaf, subgoal_guidance_start))
+                const GuidanceOutcome replan_outcome =
+                    planGuidanceToSubgoal(*leaf, subgoal_guidance_start);
+                if (replan_outcome == GuidanceOutcome::UNDECIDED)
+                {
+                    // Incomplete tick: the node stays without guidance, which
+                    // is searched again on the next tick.
+                }
+                else if (replan_outcome == GuidanceOutcome::NO_PATH)
                 {
                     RCLCPP_WARN(node_handle_->get_logger(),
                                 "[Subgoal] Replan failed for %s node %llu, pruning it and returning to parent",
@@ -1829,7 +2111,7 @@ void FFAPlannerNode::localTimerCallback()
                     end_yaw = std::atan2(dy, dx) - fov_cfg_.body_yaw;
                 }
                 interpolateAndPublishTrajectory(startup_escape_prefix,
-                                                plan_start_yaw, end_yaw, false);
+                                                plan_start_yaw, end_yaw, false, false);
                 startup_escape_traj_active_ = true;
                 startup_escape_endpoint_ = startup_escape_prefix.back();
             };
@@ -2047,9 +2329,47 @@ void FFAPlannerNode::localTimerCallback()
             std::vector<openvdb::Vec3d> primary_exec_path_short;
             double primary_access_ms = 0.0;
             std::string primary_access_failure;
-            if (!buildCertifiedAccessPath(plan_start_world, vp1_viewpoint,
-                                          primary_exec_path_raw, primary_exec_path_short,
-                                          &primary_access_ms, &primary_access_failure))
+            bool primary_access_ok =
+                buildCertifiedAccessPath(plan_start_world, vp1_viewpoint,
+                                         primary_exec_path_raw, primary_exec_path_short,
+                                         &primary_access_ms, &primary_access_failure);
+            if (!primary_access_ok)
+            {
+                // The path is already known in two certified pieces: the
+                // guidance up to a(h), and the viewpoint search's own path
+                // from a(h) to the viewpoint. The robot only needs a
+                // certified path onto them, which is a short search.
+                const auto grid_tf = map_manager_->get_grid_transform();
+                std::vector<openvdb::Coord> chain = certifiedGuidanceChain(local_guidance_path, hit);
+                if (!chain.empty() && !vp1_path.empty() &&
+                    openvdb::Coord::round(grid_tf->worldToIndex(vp1_path.front())) == chain.back())
+                {
+                    for (const openvdb::Vec3d &p : vp1_path)
+                    {
+                        chain.push_back(openvdb::Coord::round(grid_tf->worldToIndex(p)));
+                    }
+                    double via_ms = 0.0;
+                    std::string via_failure;
+                    primary_access_ok = buildPathViaCertifiedChain(
+                        openvdb::Coord::round(grid_tf->worldToIndex(plan_start_world)), chain,
+                        primary_exec_path_raw, primary_exec_path_short, &via_ms, &via_failure);
+                    if (primary_access_ok)
+                    {
+                        RCLCPP_INFO(node_handle_->get_logger(),
+                                    "[Local][FOV] Direct connect to viewpoint [%.2f, %.2f, %.2f] failed (%s, %.1f "
+                                    "ms); using the certified guidance up to a(h) and the viewpoint search's "
+                                    "path instead (%.1f ms, raw %zu, short %zu)",
+                                    vp1_viewpoint.x(), vp1_viewpoint.y(), vp1_viewpoint.z(),
+                                    primary_access_failure.c_str(), primary_access_ms,
+                                    via_ms, primary_exec_path_raw.size(), primary_exec_path_short.size());
+                    }
+                    else
+                    {
+                        primary_access_failure += "; certified pieces: " + via_failure;
+                    }
+                }
+            }
+            if (!primary_access_ok)
             {
                 if (!activateFovClearSubgoal(*leaf, &hit, hit.hit_pt, vp1_viewpoint, vp1_target_yaw,
                                              effective_plan_start_pos, plan_start_yaw))
@@ -2215,8 +2535,15 @@ void FFAPlannerNode::localTimerCallback()
                         primary_viewpoint.x(), primary_viewpoint.y(), primary_viewpoint.z(),
                         using_tight_primary ? "tight" : "standard",
                         primary_ms, primary_fov_path.size(), primary_fov_short.size(), primary_exec_path.size());
-            interpolateAndPublishTrajectory(primary_exec_path, plan_start_yaw, primary_target_yaw,
-                                            startup_escape_prefix.empty());
+            if (!interpolateAndPublishTrajectory(primary_exec_path, plan_start_yaw, primary_target_yaw,
+                                                 startup_escape_prefix.empty(), startup_escape_prefix.empty())
+                     .published)
+            {
+                // Nothing is in flight for this viewpoint: no plan to monitor.
+                // The next cycle samples its start and searches afresh.
+                clearCandidateSetVis(CandidateSetVisKind::FOV);
+                break;
+            }
 
             leaf->active_viewpoint = primary_viewpoint;
             leaf->active_anchor_seed = primary_viewpoint;
@@ -2267,44 +2594,63 @@ void FFAPlannerNode::localTimerCallback()
                                                          effective_plan_start_pos.z())));
                 openvdb::Coord goal_ijk = openvdb::Coord::round(grid_tf->worldToIndex(goal_world));
 
+                // This search may take the doubled limit of an earlier cut;
+                // the other connect searches keep the configured one.
+                if (connect_astar_max_search_time_ > 0.0)
+                {
+                    connect_astar_.max_search_time_ =
+                        connect_astar_max_search_time_ * goal_connect_budget_scale_.load();
+                }
                 auto t_conn = std::chrono::steady_clock::now();
                 int conn_result = connect_astar_.search(plan_start_ijk, goal_ijk);
                 double conn_ms = std::chrono::duration<double, std::milli>(
                                      std::chrono::steady_clock::now() - t_conn)
                                      .count();
+                connect_astar_.max_search_time_ = connect_astar_max_search_time_;
 
                 const VisLayer vis_layer =
                     (leaf->type == SubgoalType::ROOT_GOAL) ? VisLayer::ROOT : VisLayer::SUBGOAL;
 
+                std::vector<openvdb::Vec3d> conn_path;
+                std::vector<openvdb::Vec3d> conn_short;
+                bool via_guidance = false;
                 if (conn_result != Astar::PATH_FOUND)
                 {
-                    RCLCPP_WARN(node_handle_->get_logger(),
-                                "[Local] Path clear but connect A* to goal [%.2f, %.2f, %.2f] failed "
-                                "(result %d, %.1f ms), falling back to guidance path",
-                                goal_world.x(), goal_world.y(), goal_world.z(),
-                                conn_result, conn_ms);
-                    std::vector<openvdb::Vec3d> fallback_path = prependPathPrefix(
-                        startup_escape_prefix,
-                        trimPathFromPoint(local_guidance_path,
-                                          openvdb::Vec3d(effective_plan_start_pos.x(),
-                                                         effective_plan_start_pos.y(),
-                                                         effective_plan_start_pos.z())));
-                    interpolateAndPublishTrajectory(
-                        fallback_path,
-                        plan_start_yaw,
-                        (leaf->type == SubgoalType::ROOT_GOAL) ? curr_goal_yaw_ : leaf->goal_yaw,
-                        startup_escape_prefix.empty());
-                    leaf->goal_traj_published = true;
-                    leaf->status = SubgoalStatus::EXECUTING;
-                    break;
+                    // The guidance has no hit, so all of it passes the line
+                    // of sight of the strict shortener: the robot only needs
+                    // a certified path onto it, which is a short search. The
+                    // guidance is never published without that piece.
+                    const Astar::SearchFailureReason conn_reason = connect_astar_.getLastFailureReason();
+                    const std::string conn_reason_str = connect_astar_.getLastFailureReasonString();
+                    const int conn_expansions = connect_astar_.getLastExpansions();
+                    double via_ms = 0.0;
+                    std::string via_failure;
+                    if (!buildPathViaCertifiedChain(plan_start_ijk,
+                                                    certifiedGuidanceChain(local_guidance_path, hit),
+                                                    conn_path, conn_short, &via_ms, &via_failure))
+                    {
+                        holdOnGoalConnectFailure(*leaf, plan_start_ijk, goal_ijk, conn_ms, conn_reason,
+                                                 conn_reason_str.c_str(), conn_expansions,
+                                                 via_failure.c_str());
+                        break;
+                    }
+                    via_guidance = true;
+                    RCLCPP_INFO(node_handle_->get_logger(),
+                                "[Local] Direct connect to the target of %s node %llu failed (%s, %.1f ms, %d "
+                                "expansions); joined its certified guidance instead (%.1f ms, raw %zu, short %zu)",
+                                subgoalTypeStr(leaf->type),
+                                static_cast<unsigned long long>(leaf->node_id),
+                                conn_reason_str.c_str(), conn_ms, conn_expansions,
+                                via_ms, conn_path.size(), conn_short.size());
                 }
-
-                std::vector<openvdb::Vec3d> conn_path = connect_astar_.getPathAstar();
-                std::vector<openvdb::Vec3d> conn_short;
-                connect_astar_.pathShortenStrict(conn_short);
-                if (conn_short.empty())
+                else
                 {
-                    conn_short = conn_path;
+                    conn_path = connect_astar_.getPathAstar();
+                    connect_astar_.pathShortenStrict(conn_short);
+                    if (conn_short.empty())
+                    {
+                        conn_short = conn_path;
+                    }
                 }
 
                 double goal_yaw;
@@ -2314,17 +2660,22 @@ void FFAPlannerNode::localTimerCallback()
                 }
 
                 RCLCPP_INFO(node_handle_->get_logger(),
-                            "[Local] Path clear to %s node %llu, connect A* to goal "
+                            "[Local] Path clear to %s node %llu, %s to goal "
                             "[%.2f, %.2f, %.2f] (%.1f ms, %zu pts)",
                             subgoalTypeStr(leaf->type),
                             static_cast<unsigned long long>(leaf->node_id),
+                            via_guidance ? "certified guidance" : "connect A*",
                             goal_world.x(), goal_world.y(), goal_world.z(),
                             conn_ms, conn_short.size());
 
                 publishConnectPlanVis(conn_path, conn_short, vis_layer);
-                interpolateAndPublishTrajectory(
-                    prependPathPrefix(startup_escape_prefix, conn_short),
-                    plan_start_yaw, goal_yaw, startup_escape_prefix.empty());
+                if (!interpolateAndPublishTrajectory(
+                         prependPathPrefix(startup_escape_prefix, conn_short),
+                         plan_start_yaw, goal_yaw, startup_escape_prefix.empty(), startup_escape_prefix.empty())
+                         .published)
+                {
+                    break;  // nothing in flight; searched again on the next cycle
+                }
                 leaf->goal_traj_published = true;
                 leaf->status = SubgoalStatus::EXECUTING;
             }
@@ -2385,6 +2736,33 @@ void FFAPlannerNode::localTimerCallback()
                     leaf->active_viewpoint = leaf->goal_pos;
                     leaf->active_target_yaw = leaf->goal_yaw;
                     leaf->active_plan_hit_point = leaf->anchor_point;
+                    leaf->at_viewpoint_for_anchor = true;
+                    // Back to what the parent asked for: the hits met on the
+                    // way here used the same working fields.
+                    const HitpointKey anchor_key = canonicalizeHitpoint(leaf->anchor_point);
+                    if (leaf->assigned_has_search_start)
+                    {
+                        leaf->active_plan_has_search_start = true;
+                        leaf->active_plan_search_start_ijk = leaf->assigned_search_start_ijk;
+                        leaf->active_plan_search_start_world = leaf->assigned_search_start_world;
+                    }
+                    const bool lock_is_assignment =
+                        leaf->has_locked_unknown && leaf->locked_unknown_hitpoint == anchor_key;
+                    if (leaf->assigned_has_unknown && leaf->assigned_unknown_hitpoint == anchor_key &&
+                        !lock_is_assignment)
+                    {
+                        releaseObserveLock(*leaf);
+                        leaf->has_locked_unknown = true;
+                        leaf->locked_unknown = leaf->assigned_unknown;
+                        leaf->locked_unknown_hitpoint = leaf->assigned_unknown_hitpoint;
+                    }
+                    RCLCPP_INFO(node_handle_->get_logger(),
+                                "[Subgoal] Node %llu takes up its assignment for hit [%.2f, %.2f, %.2f]: search "
+                                "start %s, unknown to resolve %s",
+                                static_cast<unsigned long long>(leaf->node_id),
+                                leaf->anchor_point.x(), leaf->anchor_point.y(), leaf->anchor_point.z(),
+                                leaf->active_plan_has_search_start ? "restored" : "none",
+                                leaf->has_locked_unknown ? "set" : "none");
                     leaf->has_active_plan = true;
                     // The optimistic guidance-to-staging trajectory for this
                     // subgoal has already been executed. Keep this latched so
@@ -2586,7 +2964,8 @@ void FFAPlannerNode::handleObserveFailure(SubgoalNode &leaf, VisLayer layer, con
     const openvdb::Coord start_ijk = leaf.active_plan_search_start_ijk;
     const openvdb::Coord u = leaf.locked_unknown;
 
-    auto predicate = [this, &leaf](const SearchGoalCandidate &candidate, ReachLabel label)
+    const HitpointKey failsafe_hitpoint = canonicalizeHitpoint(leaf.active_plan_hit_point);
+    auto predicate = [this, &leaf, failsafe_hitpoint](const SearchGoalCandidate &candidate, ReachLabel label)
     {
         if (leaf.observe_failed_voxels.count(candidate.coord) > 0)
         {
@@ -2596,7 +2975,7 @@ void FFAPlannerNode::handleObserveFailure(SubgoalNode &leaf, VisLayer layer, con
         {
             return true;
         }
-        return !isViewpointRejected(leaf, candidate.coord);
+        return !isViewpointRejected(leaf, candidate.coord, failsafe_hitpoint);
     };
 
     int result = Astar::PATH_NOT_FOUND;
@@ -2656,7 +3035,13 @@ void FFAPlannerNode::handleObserveFailure(SubgoalNode &leaf, VisLayer layer, con
             if (observe_astar_.getLastGoalSearchStopReason() == GoalSearchStopReason::EXHAUSTED_NO_GOAL)
             {
                 // Every admissible candidate for the locked u has been tried
-                // (or none exists): treat like a planning refutation.
+                // (or none exists): treat like a planning refutation. Of a
+                // child at its viewpoint this is the failure of that child.
+                if (returnChildAtViewpointToParent(
+                        leaf, true, "the observation from its viewpoint failed and no other viewpoint is left"))
+                {
+                    return;
+                }
                 markHitpointExhausted(leaf, canonicalizeHitpoint(leaf.active_plan_hit_point),
                                       "locked unknown: all observe viewpoints failed or none");
             }
@@ -2759,7 +3144,7 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
     observe_astar_.clearEscapeCorridor();
     observe_astar_.setAllowSoftFrontierTraversal(true);
     observe_astar_.setGoalCandidatePredicate(
-        [this, &leaf](const SearchGoalCandidate &candidate, ReachLabel label)
+        [this, &leaf, hitpoint](const SearchGoalCandidate &candidate, ReachLabel label)
         {
             if (leaf.observe_failed_voxels.count(candidate.coord) > 0)
             {
@@ -2769,7 +3154,7 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
             {
                 return true;
             }
-            return !isViewpointRejected(leaf, candidate.coord);
+            return !isViewpointRejected(leaf, candidate.coord, hitpoint);
         });
 
     auto t0 = std::chrono::steady_clock::now();
@@ -2814,15 +3199,21 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
         clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
         clearObserveFrustumVis();
         const GoalSearchStopReason stop_reason = observe_astar_.getLastGoalSearchStopReason();
-        if (stop_reason == GoalSearchStopReason::EXHAUSTED_NO_GOAL)
-        {
-            markHitpointExhausted(leaf, hitpoint, "sampled witness unknown exhausted");
-        }
         RCLCPP_WARN(node_handle_->get_logger(),
                     "[Observe] No viewpoint found for unknown [%d,%d,%d] "
                     "(label-aware %.1fms)",
                     target_unknown.x(), target_unknown.y(), target_unknown.z(),
                     obs_ms);
+        if (stop_reason == GoalSearchStopReason::EXHAUSTED_NO_GOAL)
+        {
+            // A child at its viewpoint has nothing left to do for the hit;
+            // whether the hit is exhausted is for the parent to conclude.
+            if (returnChildAtViewpointToParent(leaf, false, "no viewpoint for the next unknown of the hit"))
+            {
+                return;
+            }
+            markHitpointExhausted(leaf, hitpoint, "sampled witness unknown exhausted");
+        }
         return;
     }
 
@@ -2843,6 +3234,40 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
     const auto &contaminated_candidates = observe_astar_.getContaminatedGoalCandidates();
     const bool failsafe_active = leaf.observe_failure_count > 0;
 
+    // The connect searches of this function start at the plan start and end
+    // at a certified viewpoint: which certified viewpoint is nearest, and the
+    // path to the chosen one. A certified viewpoint is connected to the
+    // search start through uninflated space, and so was the robot when it
+    // left that region, so a path is expected. A search cut by its time limit
+    // concludes nothing: nothing is published, no other class of viewpoint
+    // is tried instead, and the next search gets twice the time. A search
+    // that ends without a path for any other reason contradicts the map
+    // model and is reported as an anomaly.
+    const double connect_scale = observe_connect_budget_scale_.load();
+    const auto setConnectLimit = [&](bool scaled)
+    {
+        if (connect_astar_max_search_time_ > 0.0)
+        {
+            connect_astar_.max_search_time_ =
+                connect_astar_max_search_time_ * (scaled ? connect_scale : 1.0);
+        }
+    };
+    const auto holdOnConnectCut = [&](const char *what, double ms, int expansions)
+    {
+        const double next_scale = std::min(connect_scale * 2.0, 1024.0);
+        observe_connect_budget_scale_.store(next_scale);
+        clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
+        clearObserveFrustumVis();
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Connect] Search from plan start [%.2f, %.2f, %.2f] %s for hit [%.2f, %.2f, %.2f] "
+                    "cut by its time limit (%.1f ms, %d expansions): nothing is concluded and nothing "
+                    "is published; the next search gets %.2f s",
+                    plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(), what,
+                    hit_pt.x(), hit_pt.y(), hit_pt.z(), ms, expansions,
+                    connect_astar_max_search_time_ * next_scale);
+        requestBrakeForSlowPlanning("connect search to an observe viewpoint cut by its time limit");
+    };
+
     bool selected_candidate_path = false;
     ReachLabel selected_label = observe_astar_.getLastPathLabel();
     if (!certified_candidates.empty())
@@ -2851,6 +3276,7 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
         double select_ms = 0.0;
         std::string select_fail;
         const openvdb::Vec3d start_world(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z());
+        setConnectLimit(true);
         const bool selected =
             failsafe_active
                 ? selectGoalFromSeeds(start_world, certified_candidates,
@@ -2858,6 +3284,9 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
                                       selected_goal_world, &select_ms, &select_fail)
                 : selectGoalFromSet(start_world, certified_candidates,
                                     selected_goal_world, &select_ms, &select_fail);
+        setConnectLimit(false);
+        // Both selectors answer "no free path ..." only after a search.
+        const bool select_searched = !selected && select_fail.rfind("no free path", 0) == 0;
         if (selected)
         {
             const openvdb::Coord selected_goal_ijk =
@@ -2868,8 +3297,29 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
                 selected_label = ReachLabel::CERTIFIED;
             }
         }
+        else if (select_searched &&
+                 connect_astar_.getLastGoalSetStop() == ConnectAstar::GoalSetStop::TIME_LIMIT)
+        {
+            holdOnConnectCut("to the certified viewpoints", select_ms,
+                             connect_astar_.getLastGoalSetExpansions());
+            return false;
+        }
         else
         {
+            if (select_searched)
+            {
+                const openvdb::Coord start_ijk_diag =
+                    openvdb::Coord::round(grid_tf->worldToIndex(start_world));
+                RCLCPP_ERROR(node_handle_->get_logger(),
+                             "[Local][Anomaly] No certified path from the plan start [%.2f, %.2f, %.2f] "
+                             "(strict-free %d) to any of the %zu certified viewpoints for hit "
+                             "[%.2f, %.2f, %.2f] | connect %s, %.1f ms, %d expansions",
+                             plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(),
+                             isStrictFreeVoxel(start_ijk_diag) ? 1 : 0, certified_candidates.size(),
+                             hit_pt.x(), hit_pt.y(), hit_pt.z(),
+                             ConnectAstar::goalSetStopStr(connect_astar_.getLastGoalSetStop()),
+                             select_ms, connect_astar_.getLastGoalSetExpansions());
+            }
             RCLCPP_WARN(node_handle_->get_logger(),
                         "[Observe] %zu certified VPs unreachable from plan start "
                         "[%.2f, %.2f, %.2f] (%s, %.1f ms); falling back to contaminated set",
@@ -2909,7 +3359,7 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
     }
     const openvdb::Coord viewpoint_ijk = openvdb::Coord::round(grid_tf->worldToIndex(viewpoint));
     if (selected_label == ReachLabel::CONTAMINATED &&
-        isViewpointRejected(leaf, viewpoint_ijk))
+        isViewpointRejected(leaf, viewpoint_ijk, canonicalizeHitpoint(hit_pt)))
     {
         clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
         clearObserveFrustumVis();
@@ -2979,28 +3429,31 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
             child->has_certified_guidance_start = true;
             child->certified_guidance_start_ijk = parent_search_start_ijk;
             child->certified_guidance_start_world = parent_search_start_world;
+            child->assigned_has_search_start = true;
+            child->assigned_search_start_ijk = parent_search_start_ijk;
+            child->assigned_search_start_world = parent_search_start_world;
         }
-        // Freeze the guidance origin (inherit subtree anchor, else the
-        // creation-time plan start / lookahead).
-        child->has_guidance_origin = true;
-        if (parent->has_guidance_origin)
-        {
-            child->guidance_origin_ijk = parent->guidance_origin_ijk;
-            child->guidance_origin_world = parent->guidance_origin_world;
-        }
-        else
+        child->assigned_has_unknown = lock_valid;
+        child->assigned_unknown = lock_u;
+        child->assigned_unknown_hitpoint = lock_hit;
+        // The child's guidance starts where the robot will be when it is
+        // followed: the plan start (lookahead) at creation. Not the parent's
+        // origin, which the robot may have left long ago.
         {
             const openvdb::Vec3d origin_w(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z());
+            child->has_guidance_origin = true;
             child->guidance_origin_world = origin_w;
             child->guidance_origin_ijk =
                 openvdb::Coord::round(grid_tf->worldToIndex(origin_w));
         }
 
-        if (!planGuidanceToSubgoal(*child, plan_start_pos))
+        // UNDECIDED keeps the child: its guidance is searched again on the
+        // next tick and nothing is recorded.
+        if (planGuidanceToSubgoal(*child, plan_start_pos) == GuidanceOutcome::NO_PATH)
         {
             clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
             clearObserveFrustumVis();
-            markViewpointRejected(*parent, viewpoint_ijk);
+            markViewpointRejected(*parent, viewpoint_ijk, canonicalizeHitpoint(hit_pt));
             stashChildNoGood(*parent, *child);
             RCLCPP_WARN(node_handle_->get_logger(),
                         "[Subgoal] Label-contaminated observe fallback found viewpoint [%.2f, %.2f, %.2f] but no optimistic guidance path from robot",
@@ -3044,11 +3497,13 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
     openvdb::Coord plan_start_ijk = openvdb::Coord::round(
         grid_tf->worldToIndex(openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z())));
 
+    setConnectLimit(true);
     auto t1 = std::chrono::steady_clock::now();
     int connect_result = connect_astar_.search(plan_start_ijk, viewpoint_ijk);
     double connect_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t1)
                             .count();
+    setConnectLimit(false);
 
     if (layer == VisLayer::ROOT ? (pub_connect_debug_tree_->get_subscription_count() > 0)
                                 : (pub_subgoal_connect_debug_tree_->get_subscription_count() > 0))
@@ -3058,26 +3513,62 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
         publishDebugTreeVis(tree_mk, DebugTreeKind::CONNECT, layer);
     }
 
+    std::vector<openvdb::Vec3d> connect_path;
+    std::vector<openvdb::Vec3d> connect_short;
     if (connect_result != Astar::PATH_FOUND)
     {
-        clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
-        clearObserveFrustumVis();
-        RCLCPP_WARN(node_handle_->get_logger(),
-                    "[Connect] No path from plan-start [%.2f,%.2f,%.2f] to viewpoint "
-                    "[%.2f,%.2f,%.2f] (%.1fms)",
-                    plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(),
-                    viewpoint.x(), viewpoint.y(), viewpoint.z(),
-                    connect_ms);
-        return false;
+        // The observe search's own path from its start to the viewpoint is
+        // certified: the robot only needs a certified path onto it.
+        const std::string connect_reason = connect_astar_.getLastFailureReasonString();
+        const Astar::SearchFailureReason connect_reason_code = connect_astar_.getLastFailureReason();
+        const int connect_expansions = connect_astar_.getLastExpansions();
+        std::vector<openvdb::Coord> chain;
+        chain.reserve(obs_path.size());
+        for (const openvdb::Vec3d &p : obs_path)
+        {
+            chain.push_back(openvdb::Coord::round(grid_tf->worldToIndex(p)));
+        }
+        double via_ms = 0.0;
+        std::string via_failure;
+        if (!buildPathViaCertifiedChain(plan_start_ijk, chain, connect_path, connect_short,
+                                        &via_ms, &via_failure))
+        {
+            if (connect_reason_code == Astar::SearchFailureReason::TIME_LIMIT)
+            {
+                holdOnConnectCut("to the selected viewpoint", connect_ms, connect_expansions);
+                return false;
+            }
+            clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
+            clearObserveFrustumVis();
+            RCLCPP_ERROR(node_handle_->get_logger(),
+                         "[Local][Anomaly] No certified path from the plan start [%.2f, %.2f, %.2f] "
+                         "(strict-free %d) to the certified viewpoint [%.2f, %.2f, %.2f] (strict-free %d) "
+                         "for hit [%.2f, %.2f, %.2f] | connect %s, %.1f ms, %d expansions | onto the "
+                         "observe search's path: %s",
+                         plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(),
+                         isStrictFreeVoxel(plan_start_ijk) ? 1 : 0,
+                         viewpoint.x(), viewpoint.y(), viewpoint.z(),
+                         isStrictFreeVoxel(viewpoint_ijk) ? 1 : 0,
+                         hit_pt.x(), hit_pt.y(), hit_pt.z(),
+                         connect_reason.c_str(), connect_ms, connect_expansions, via_failure.c_str());
+            return false;
+        }
+        RCLCPP_INFO(node_handle_->get_logger(),
+                    "[Connect] Direct connect to observe viewpoint failed (%s, %.1f ms); joined the observe "
+                    "search's certified path instead (%.1f ms)",
+                    connect_reason.c_str(), connect_ms, via_ms);
+    }
+    else
+    {
+        connect_path = connect_astar_.getPathAstar();
+        connect_astar_.pathShortenStrict(connect_short);
+        if (connect_short.empty())
+        {
+            connect_short = connect_path;
+        }
     }
 
-    std::vector<openvdb::Vec3d> connect_path = connect_astar_.getPathAstar();
-    std::vector<openvdb::Vec3d> connect_short;
-    connect_astar_.pathShortenStrict(connect_short);
-    if (connect_short.empty())
-    {
-        connect_short = connect_path;
-    }
+    observe_connect_budget_scale_.store(1.0);
 
     RCLCPP_WARN(node_handle_->get_logger(),
                 "[Connect] Found path to observe viewpoint "
@@ -3102,7 +3593,14 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
         exec_path = {openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z()),
                      viewpoint};
     }
-    interpolateAndPublishTrajectory(exec_path, plan_start_yaw, target_yaw);
+    if (!interpolateAndPublishTrajectory(exec_path, plan_start_yaw, target_yaw).published)
+    {
+        // Nothing is in flight for this viewpoint. The unknown stays locked;
+        // the next cycle searches its viewpoint again on the current map.
+        clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
+        clearObserveFrustumVis();
+        return false;
+    }
 
     leaf.active_viewpoint = viewpoint;
     leaf.active_anchor_seed = viewpoint;
@@ -3330,18 +3828,66 @@ FFAPlannerNode::canonicalizeHitpoint(const openvdb::Vec3d &hit_pt) const
 }
 
 bool FFAPlannerNode::isViewpointRejected(const SubgoalNode &context,
-                                         const openvdb::Coord &viewpoint_ijk) const
+                                         const openvdb::Coord &viewpoint_ijk,
+                                         const HitpointKey &hitpoint) const
 {
     std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-    return context.rejected_viewpoint_voxels.find(viewpoint_ijk) !=
-           context.rejected_viewpoint_voxels.end();
+    return context.isViewpointRejected(viewpoint_ijk, hitpoint);
 }
 
 bool FFAPlannerNode::markViewpointRejected(SubgoalNode &context,
-                                           const openvdb::Coord &viewpoint_ijk)
+                                           const openvdb::Coord &viewpoint_ijk,
+                                           const HitpointKey &hitpoint)
 {
     std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-    return context.rejected_viewpoint_voxels.insert(viewpoint_ijk).second;
+    return context.rejectViewpoint(viewpoint_ijk, hitpoint);
+}
+
+bool FFAPlannerNode::returnChildAtViewpointToParent(SubgoalNode &leaf, bool viewpoint_failed, const char *why)
+{
+    if (leaf.type == SubgoalType::ROOT_GOAL || !leaf.at_viewpoint_for_anchor || !root_subgoal_)
+    {
+        return false;
+    }
+    // Only for the hit the child was created for; a hit on the child's own
+    // guidance is the child's.
+    if (!(canonicalizeHitpoint(leaf.active_plan_hit_point) == canonicalizeHitpoint(leaf.anchor_point)))
+    {
+        return false;
+    }
+    SubgoalNode *parent = findParentSubgoalByChildId(*root_subgoal_, leaf.node_id);
+    if (!parent)
+    {
+        return false;
+    }
+    const uint64_t leaf_id = leaf.node_id;
+    RCLCPP_WARN(node_handle_->get_logger(),
+                "[Subgoal] Child node %llu at its viewpoint [%.2f, %.2f, %.2f] cannot go on with hit "
+                "[%.2f, %.2f, %.2f] of parent node %llu (%s): removing it and returning to the parent%s",
+                static_cast<unsigned long long>(leaf_id),
+                leaf.goal_pos.x(), leaf.goal_pos.y(), leaf.goal_pos.z(),
+                leaf.anchor_point.x(), leaf.anchor_point.y(), leaf.anchor_point.z(),
+                static_cast<unsigned long long>(parent->node_id), why,
+                viewpoint_failed ? ", where the viewpoint is rejected" : "");
+    // Viewpoints the robot stood at without resolving the unknown stay
+    // excluded when the parent goes on with the same unknown.
+    if (parent->has_locked_unknown && leaf.has_locked_unknown &&
+        parent->locked_unknown == leaf.locked_unknown &&
+        parent->locked_unknown_hitpoint == leaf.locked_unknown_hitpoint)
+    {
+        parent->observe_failed_voxels.insert(leaf.observe_failed_voxels.begin(),
+                                             leaf.observe_failed_voxels.end());
+        parent->observe_failure_count = std::max(parent->observe_failure_count, leaf.observe_failure_count);
+    }
+    if (viewpoint_failed)
+    {
+        markParentViewpointRejected(leaf);  // also hands the child's memory up
+    }
+    clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
+    clearObserveFrustumVis();
+    occlusion_analyzer_.reset();
+    pruneSubgoalNodeById(*root_subgoal_, leaf_id);
+    return true;
 }
 
 bool FFAPlannerNode::markParentViewpointRejected(SubgoalNode &child)
@@ -3361,7 +3907,8 @@ bool FFAPlannerNode::markParentViewpointRejected(SubgoalNode &child)
     const openvdb::Coord viewpoint_ijk =
         openvdb::Coord::round(tf->worldToIndex(child.goal_pos));
 
-    const bool inserted = markViewpointRejected(*parent, viewpoint_ijk);
+    const bool inserted =
+        markViewpointRejected(*parent, viewpoint_ijk, canonicalizeHitpoint(child.anchor_point));
     stashChildNoGood(*parent, child);
     return inserted;
 }
@@ -3369,29 +3916,20 @@ bool FFAPlannerNode::markParentViewpointRejected(SubgoalNode &child)
 void FFAPlannerNode::stashChildNoGood(SubgoalNode &parent, const SubgoalNode &child)
 {
     const HitpointKey dependency = canonicalizeHitpoint(child.anchor_point);
-    std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-    SubgoalNode::PendingNoGood &pending = parent.pending_no_good_by_hitpoint[dependency];
-    pending.rejected_viewpoint_voxels.insert(child.rejected_viewpoint_voxels.begin(),
-                                            child.rejected_viewpoint_voxels.end());
-    pending.exhausted_hitpoints.insert(child.exhausted_hitpoints.begin(),
-                                       child.exhausted_hitpoints.end());
-}
-
-void FFAPlannerNode::propagatePendingNoGoodForHitpoint(SubgoalNode &context,
-                                                       const HitpointKey &hitpoint)
-{
-    std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-    auto it = context.pending_no_good_by_hitpoint.find(hitpoint);
-    if (it == context.pending_no_good_by_hitpoint.end())
+    int failures = 0;
     {
-        return;
+        std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
+        parent.stashChild(dependency, child);
+        failures = ++child_failures_by_context_[parent.node_id][dependency];
     }
-
-    context.rejected_viewpoint_voxels.insert(it->second.rejected_viewpoint_voxels.begin(),
-                                            it->second.rejected_viewpoint_voxels.end());
-    context.exhausted_hitpoints.insert(it->second.exhausted_hitpoints.begin(),
-                                       it->second.exhausted_hitpoints.end());
-    context.pending_no_good_by_hitpoint.erase(it);
+    RCLCPP_INFO(node_handle_->get_logger(),
+                "[Refute] Stashed memory of failed child node %llu under hitpoint [%d,%d,%d] of context "
+                "node %llu: %zu rejected viewpoints, %zu exhausted hitpoints (failed children for this "
+                "hitpoint here: %d)",
+                static_cast<unsigned long long>(child.node_id),
+                dependency.coord.x(), dependency.coord.y(), dependency.coord.z(),
+                static_cast<unsigned long long>(parent.node_id),
+                child.rejected_viewpoint_voxels.size(), child.exhausted_hitpoints.size(), failures);
 }
 
 bool FFAPlannerNode::isHitpointKeyCleared(const HitpointKey &key) const
@@ -3412,29 +3950,8 @@ bool FFAPlannerNode::invalidateClearedRejections(SubgoalNode &node)
 {
     std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
 
-    for (auto it = node.pending_no_good_by_hitpoint.begin();
-         it != node.pending_no_good_by_hitpoint.end();)
-    {
-        if (isHitpointKeyCleared(it->first))
-        {
-            it = node.pending_no_good_by_hitpoint.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
-
-    bool own_hitpoint_cleared = false;
-    for (const HitpointKey &hitpoint : node.exhausted_hitpoints)
-    {
-        if (isHitpointKeyCleared(hitpoint))
-        {
-            own_hitpoint_cleared = true;
-            break;
-        }
-    }
-    if (!own_hitpoint_cleared)
+    if (!node.invalidateCleared([this](const HitpointKey &key)
+                                { return isHitpointKeyCleared(key); }))
     {
         return false;
     }
@@ -3444,9 +3961,6 @@ bool FFAPlannerNode::invalidateClearedRejections(SubgoalNode &node)
                 "observations; resetting the context rejection memory and pruning descendants",
                 static_cast<unsigned long long>(node.node_id));
 
-    node.rejected_viewpoint_voxels.clear();
-    node.exhausted_hitpoints.clear();
-    node.pending_no_good_by_hitpoint.clear();
     pruneSubgoalChildren(node);
     clearNodeExecutionState(node);
     return true;
@@ -3458,9 +3972,7 @@ bool FFAPlannerNode::hasRefutationMemory() const
     const SubgoalNode *node = root_subgoal_.get();
     while (node)
     {
-        if (!node->rejected_viewpoint_voxels.empty() ||
-            !node->exhausted_hitpoints.empty() ||
-            !node->pending_no_good_by_hitpoint.empty())
+        if (node->hasRejections())
         {
             return true;
         }
@@ -3474,12 +3986,23 @@ void FFAPlannerNode::markHitpointExhausted(SubgoalNode &leaf,
                                            const char *reason)
 {
     bool inserted = false;
+    ffa::RefutationMemory::Promotion promotion;
     {
         std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-        inserted = leaf.exhausted_hitpoints.insert(hitpoint).second;
+        inserted = leaf.markExhausted(hitpoint, &promotion);
     }
-
-    propagatePendingNoGoodForHitpoint(leaf, hitpoint);
+    if (promotion.had_pending)
+    {
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Refute] Promoted memory of failed children under hitpoint [%d,%d,%d] into context "
+                    "node %llu: +%zu rejected viewpoints (of %zu stashed), +%zu exhausted hitpoints "
+                    "(of %zu stashed); context now holds %zu rejected viewpoints, %zu exhausted hitpoints",
+                    hitpoint.coord.x(), hitpoint.coord.y(), hitpoint.coord.z(),
+                    static_cast<unsigned long long>(leaf.node_id),
+                    promotion.new_viewpoints, promotion.stashed_viewpoints,
+                    promotion.new_hitpoints, promotion.stashed_hitpoints,
+                    leaf.rejected_viewpoint_voxels.size(), leaf.exhausted_hitpoints.size());
+    }
 
     if (!inserted)
     {
@@ -3514,27 +4037,18 @@ std::unordered_set<openvdb::Coord, CoordHash>
 FFAPlannerNode::buildRejectedHitpointBlockedSet(const SubgoalNode *context) const
 {
     std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
-    std::unordered_set<openvdb::Coord, CoordHash> blocked;
     if (!context)
     {
-        return blocked;
+        return {};
     }
-    for (const HitpointKey &hitpoint : context->exhausted_hitpoints)
-    {
-        blocked.insert(hitpoint.coord);
-    }
-    return blocked;
+    return context->exhaustedBlockedSet();
 }
 
 std::unordered_set<openvdb::Coord, CoordHash>
 FFAPlannerNode::buildGuidanceBlockedSet(const SubgoalNode &node) const
 {
-    std::unordered_set<openvdb::Coord, CoordHash> blocked = buildRejectedHitpointBlockedSet(&node);
-    for (const HitpointKey &hitpoint : node.ancestor_hitpoints)
-    {
-        blocked.insert(hitpoint.coord);
-    }
-    return blocked;
+    std::lock_guard<std::recursive_mutex> lk(refute_state_mtx_);
+    return node.guidanceBlockedSet();
 }
 
 FFAPlannerNode::FovCandidateState
@@ -3639,13 +4153,14 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
     fov_astar_.setExpandGoalCells(view_wall_enable_ && fov_expand_goal_cells_);
     fov_astar_.clearEscapeCorridor();
     fov_astar_.setGoalCandidatePredicate(
-        [this, &context](const SearchGoalCandidate &candidate, ReachLabel label)
+        [this, &context, fov_hitpoint = canonicalizeHitpoint(target_hit)](
+            const SearchGoalCandidate &candidate, ReachLabel label)
         {
             if (label == ReachLabel::CERTIFIED)
             {
                 return true;
             }
-            return !isViewpointRejected(context, candidate.coord);
+            return !isViewpointRejected(context, candidate.coord, fov_hitpoint);
         });
 
     fov_astar_.reset();
@@ -3746,7 +4261,10 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
     if (!certified_candidates.empty())
     {
         openvdb::Vec3d selected_goal_world;
-        if (selectGoalFromSet(search_anchor, certified_candidates, selected_goal_world))
+        double connect_ms = 0.0;
+        std::string connect_failure = "certified path extraction failed";
+        if (selectGoalFromSet(search_anchor, certified_candidates, selected_goal_world,
+                              &connect_ms, &connect_failure))
         {
             const openvdb::Coord selected_goal_ijk =
                 openvdb::Coord::round(grid_tf->worldToIndex(selected_goal_world));
@@ -3755,6 +4273,29 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
                 selected_candidate_path = true;
                 selected_label = ReachLabel::CERTIFIED;
             }
+        }
+        if (!selected_candidate_path)
+        {
+            // Certified viewpoints exist from a(h) but the anchor does not
+            // connect to them: a(h) is then not certified-reachable from the
+            // anchor (or the connect search ran out of time).
+            const GoalSearchStats &st = fov_astar_.getLastGoalSearchStats();
+            const GoalSearchStopReason stop = fov_astar_.getLastGoalSearchStopReason();
+            const openvdb::Vec3d start_world = grid_tf->indexToWorld(search_start_ijk);
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[FOV][Diag] certified candidates not connectable | hit [%.2f, %.2f, %.2f] a(h) [%.2f, %.2f, %.2f] "
+                        "anchor [%.2f, %.2f, %.2f] | %s (connect %.1f ms) | certified %zu contaminated %zu | "
+                        "search stop=%s %.1f ms closed cert=%zu cont=%zu",
+                        target_hit.x(), target_hit.y(), target_hit.z(),
+                        start_world.x(), start_world.y(), start_world.z(),
+                        search_anchor.x(), search_anchor.y(), search_anchor.z(),
+                        connect_failure.c_str(), connect_ms,
+                        certified_candidates.size(), contaminated_candidates.size(),
+                        stop == GoalSearchStopReason::TIME_LIMIT  ? "time_limit"
+                        : stop == GoalSearchStopReason::EXHAUSTED ? "exhausted"
+                                                                  : "other",
+                        elapsed_ms_out,
+                        static_cast<size_t>(st.closed_certified), static_cast<size_t>(st.closed_contaminated));
         }
     }
     if (!selected_candidate_path && !contaminated_candidates.empty())
@@ -3800,7 +4341,7 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
     target_yaw_out = std::atan2(dy, dx) - fov_cfg_.body_yaw;
     const openvdb::Coord viewpoint_ijk = openvdb::Coord::round(grid_tf->worldToIndex(viewpoint_out));
     if (selected_label == ReachLabel::CONTAMINATED &&
-        isViewpointRejected(context, viewpoint_ijk))
+        isViewpointRejected(context, viewpoint_ijk, canonicalizeHitpoint(target_hit)))
     {
         raw_path_out.clear();
         short_path_out.clear();
@@ -3929,6 +4470,208 @@ void FFAPlannerNode::runCandidateExhaustDiag(const openvdb::Vec3d &target_hit,
                     diag_observe_astar_.getContaminatedGoalCandidates().size(),
                     dc.closed_occ_inflated, dc.sight_only_goals);
     }
+}
+
+bool FFAPlannerNode::buildPathViaCertifiedChain(const openvdb::Coord &plan_start_ijk,
+                                                const std::vector<openvdb::Coord> &chain_in,
+                                                std::vector<openvdb::Vec3d> &raw_path_out,
+                                                std::vector<openvdb::Vec3d> &short_path_out,
+                                                double *elapsed_ms_out,
+                                                std::string *failure_reason_out)
+{
+    raw_path_out.clear();
+    short_path_out.clear();
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto fail = [&](const char *why)
+    {
+        if (elapsed_ms_out)
+        {
+            *elapsed_ms_out = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+        }
+        if (failure_reason_out)
+        {
+            *failure_reason_out = why;
+        }
+        return false;
+    };
+
+    std::vector<openvdb::Coord> chain;
+    chain.reserve(chain_in.size());
+    for (const openvdb::Coord &c : chain_in)
+    {
+        if (chain.empty() || chain.back() != c)
+        {
+            chain.push_back(c);
+        }
+    }
+    if (chain.empty())
+    {
+        return fail("empty chain");
+    }
+
+    // The chain was certified by the searches that produced it. It is tested
+    // again here, link by link, with the line of sight the strict shortener
+    // and the corridor builder use, against the map as it is now.
+    const double growth_m = connect_astar_.corridorCubeGrowth() + path_shorten::kTouchPad;
+    const auto link_clear = [&](const openvdb::Coord &a, const openvdb::Coord &b)
+    {
+        return map_manager_->segment_clear_of_grown_inflated_index(a, b, growth_m);
+    };
+    if (!isStrictFreeVoxel(chain.front()))
+    {
+        return fail("chain start not strict-free");
+    }
+    for (size_t i = 0; i + 1 < chain.size(); ++i)
+    {
+        if (!link_clear(chain[i], chain[i + 1]))
+        {
+            return fail("chain link not certified");
+        }
+    }
+
+    // Length left to the chain end from each vertex (voxels).
+    const auto dist = [](const openvdb::Coord &a, const openvdb::Coord &b)
+    {
+        const openvdb::Coord d = b - a;
+        return std::sqrt(static_cast<double>(d.x() * d.x() + d.y() * d.y() + d.z() * d.z()));
+    };
+    std::vector<double> remaining(chain.size(), 0.0);
+    for (size_t i = chain.size() - 1; i-- > 0;)
+    {
+        remaining[i] = remaining[i + 1] + dist(chain[i], chain[i + 1]);
+    }
+
+    // Where the robot may join the chain: every vertex, and along a long
+    // link every few voxels, where the rest of the link passes the line of
+    // sight from that voxel. `next` is the first chain vertex after the join.
+    struct Join
+    {
+        double cost = 0.0;
+        size_t next = 0;
+    };
+    std::unordered_map<openvdb::Coord, Join, CoordHash> joins;
+    const auto add_join = [&](const openvdb::Coord &c, double cost, size_t next)
+    {
+        auto it = joins.find(c);
+        if (it == joins.end() || cost < it->second.cost)
+        {
+            joins[c] = Join{cost, next};
+        }
+    };
+    constexpr int kJoinStride = 5; // voxels
+    for (size_t i = 0; i < chain.size(); ++i)
+    {
+        add_join(chain[i], remaining[i], i + 1);
+        if (i + 1 >= chain.size())
+        {
+            break;
+        }
+        const openvdb::Coord &a = chain[i];
+        const openvdb::Coord &b = chain[i + 1];
+        const openvdb::Coord d = b - a;
+        const int steps = std::max({std::abs(d.x()), std::abs(d.y()), std::abs(d.z())});
+        for (int k = kJoinStride; k + kJoinStride <= steps; k += kJoinStride)
+        {
+            const double f = static_cast<double>(k) / steps;
+            const openvdb::Coord w(a.x() + static_cast<int>(std::lround(d.x() * f)),
+                                   a.y() + static_cast<int>(std::lround(d.y() * f)),
+                                   a.z() + static_cast<int>(std::lround(d.z() * f)));
+            if (isStrictFreeVoxel(w) && link_clear(w, b))
+            {
+                add_join(w, dist(w, b) + remaining[i + 1], i + 1);
+            }
+        }
+    }
+
+    std::vector<ConnectAstar::GoalSeed> seeds;
+    seeds.reserve(joins.size());
+    for (const auto &kv : joins)
+    {
+        ConnectAstar::GoalSeed seed;
+        seed.coord = kv.first;
+        seed.init_cost = kv.second.cost;
+        seeds.push_back(seed);
+    }
+
+    connect_astar_.reset();
+    if (connect_astar_.searchToGoalSet(plan_start_ijk, seeds) != Astar::PATH_FOUND)
+    {
+        return fail("no certified path from the plan start onto the chain");
+    }
+    const std::vector<openvdb::Vec3d> join_world = connect_astar_.getPathAstar();
+    if (join_world.empty())
+    {
+        return fail("empty join path");
+    }
+
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    std::vector<openvdb::Coord> full;
+    full.reserve(join_world.size() + chain.size());
+    for (const openvdb::Vec3d &p : join_world)
+    {
+        full.push_back(openvdb::Coord::round(tf->worldToIndex(p)));
+    }
+    const auto joined = joins.find(full.back());
+    if (joined == joins.end())
+    {
+        return fail("join path does not end on the chain");
+    }
+    for (size_t i = joined->second.next; i < chain.size(); ++i)
+    {
+        full.push_back(chain[i]);
+    }
+
+    raw_path_out.reserve(full.size());
+    for (const openvdb::Coord &c : full)
+    {
+        raw_path_out.push_back(tf->indexToWorld(c));
+    }
+    short_path_out = connect_astar_.shortenCoordsStrict(full);
+    if (short_path_out.empty())
+    {
+        short_path_out = raw_path_out;
+    }
+    if (elapsed_ms_out)
+    {
+        *elapsed_ms_out = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+    }
+    if (failure_reason_out)
+    {
+        failure_reason_out->clear();
+    }
+    return true;
+}
+
+std::vector<openvdb::Coord> FFAPlannerNode::certifiedGuidanceChain(
+    const std::vector<openvdb::Vec3d> &local_guidance_path,
+    const SafeEdgeHitResult &hit) const
+{
+    std::vector<openvdb::Coord> chain;
+    if (local_guidance_path.empty())
+    {
+        return chain;
+    }
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const bool has_hit = hit.safe_edge_reached || hit.path_blocked;
+    if (has_hit && !hit.has_search_start)
+    {
+        return chain;
+    }
+    const size_t last_vertex =
+        has_hit ? std::min(hit.hit_idx, local_guidance_path.size() - 1) : local_guidance_path.size() - 1;
+    for (size_t i = 0; i <= last_vertex; ++i)
+    {
+        chain.push_back(openvdb::Coord::round(tf->worldToIndex(local_guidance_path[i])));
+    }
+    if (has_hit)
+    {
+        chain.push_back(hit.search_start_ijk);
+    }
+    return chain;
 }
 
 bool FFAPlannerNode::buildCertifiedAccessPath(const openvdb::Vec3d &start_world,
@@ -4135,7 +4878,7 @@ bool FFAPlannerNode::activateFovClearSubgoal(SubgoalNode &parent,
 {
     const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
     const openvdb::Coord viewpoint_ijk = openvdb::Coord::round(tf->worldToIndex(viewpoint));
-    if (isViewpointRejected(parent, viewpoint_ijk))
+    if (isViewpointRejected(parent, viewpoint_ijk, canonicalizeHitpoint(target_hit)))
     {
         RCLCPP_WARN(node_handle_->get_logger(),
                     "[Subgoal] Refusing rejected FOV_CLEAR viewpoint voxel [%d,%d,%d] "
@@ -4153,24 +4896,24 @@ bool FFAPlannerNode::activateFovClearSubgoal(SubgoalNode &parent,
         child->has_certified_guidance_start = true;
         child->certified_guidance_start_ijk = target_hit_context->search_start_ijk;
         child->certified_guidance_start_world = target_hit_context->search_start_world;
+        child->assigned_has_search_start = true;
+        child->assigned_search_start_ijk = target_hit_context->search_start_ijk;
+        child->assigned_search_start_world = target_hit_context->search_start_world;
     }
-    // Freeze the guidance origin: inherit the subtree anchor, or freeze the
-    // current plan start (lookahead) at creation.
-    child->has_guidance_origin = true;
-    if (parent.has_guidance_origin)
-    {
-        child->guidance_origin_ijk = parent.guidance_origin_ijk;
-        child->guidance_origin_world = parent.guidance_origin_world;
-    }
-    else
+    // The child's guidance starts where the robot will be when it is
+    // followed: the plan start (lookahead) at creation. Not the parent's
+    // origin, which the robot may have left long ago.
     {
         const openvdb::Vec3d origin_w(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z());
+        child->has_guidance_origin = true;
         child->guidance_origin_world = origin_w;
         child->guidance_origin_ijk = openvdb::Coord::round(tf->worldToIndex(origin_w));
     }
-    if (!planGuidanceToSubgoal(*child, plan_start_pos))
+    // UNDECIDED keeps the child: its guidance is searched again on the next
+    // tick and nothing is recorded.
+    if (planGuidanceToSubgoal(*child, plan_start_pos) == GuidanceOutcome::NO_PATH)
     {
-        markViewpointRejected(parent, viewpoint_ijk);
+        markViewpointRejected(parent, viewpoint_ijk, canonicalizeHitpoint(target_hit));
         stashChildNoGood(parent, *child);
         return false;
     }
@@ -6074,6 +6817,143 @@ void FFAPlannerNode::refreshCommittedSegment()
     committed_end_traj_id_ = plan_start_lookahead_.traj_id;
 }
 
+void FFAPlannerNode::requestBrakeForSlowPlanning(const char *why)
+{
+    if (slow_plan_brake_requested_ || rest_hold_active_)
+    {
+        return;
+    }
+    const LookaheadState la = getLookaheadState();
+    if (!la.valid || la.at_end || la.vel.norm() <= 0.05)
+    {
+        return;  // at rest already: a plan from here cannot go stale
+    }
+    slow_plan_brake_requested_ = true;
+    RCLCPP_WARN(node_handle_->get_logger(),
+                "[Brake] %s while the robot is moving (lookahead at %.2f m/s): braking to rest before the "
+                "search is repeated",
+                why, la.vel.norm());
+}
+
+bool FFAPlannerNode::publishBrakeToRest(std::string &why_not)
+{
+    why_not.clear();
+    const LookaheadState &la = plan_start_lookahead_;
+    const PublishedCorridor &pc = published_corridor_;
+    if (!la.valid || la.at_end || la.vel.norm() <= 0.05)
+    {
+        why_not = "already at rest";
+        return false;
+    }
+    if (!committed_.valid || committed_.kind != "brake" || pc.traj_id == 0 || pc.traj_id != la.traj_id)
+    {
+        why_not = "no usable braking segment on the executing plan" +
+                  (committed_missing_reason_.empty() ? std::string() : " (" + committed_missing_reason_ + ")") +
+                  ": the robot follows it to its end";
+        return false;
+    }
+    const double total = pc.traj.getTotalDuration();
+    const double t0 = std::clamp(la.t_eval, 0.0, total);
+    const double tau_end = std::clamp(committed_.witness.tau_end, t0, total);
+    if (tau_end >= total - 1.0e-6)
+    {
+        why_not = "the executing plan stops by itself within the braking time";
+        return false;
+    }
+    const double T = 2.0 * (tau_end - t0);  // the warp uses T / 2 of plan time
+    if (T < 1.0e-3)
+    {
+        why_not = "degenerate braking time";
+        return false;
+    }
+
+    trajectory_msgs::msg::MultiDOFJointTrajectory traj;
+    traj.header.stamp = node_handle_->now();
+    traj.header.frame_id = world_frame_id_;
+    traj.joint_names.push_back(robot_frame_id_);
+
+    std::vector<Eigen::Vector3d> cache_positions, cache_velocities, cache_accelerations;
+    std::vector<double> cache_yaws, cache_times, cache_arclen;
+    double accum_len = 0.0;
+    const auto append_point = [&](double t)
+    {
+        const double u = std::clamp(t / T, 0.0, 1.0);
+        const double sigma = std::min(t0 + T * traj_optimizer::brakeWarp(u), tau_end);
+        const double rate = traj_optimizer::brakeWarpRate(u);
+        const Eigen::Vector3d plan_vel = pc.traj.getVel(sigma);
+        const Eigen::Vector3d pos = pc.traj.getPos(sigma);
+        const Eigen::Vector3d vel = plan_vel * rate;
+        const Eigen::Vector3d acc = pc.traj.getAcc(sigma) * rate * rate +
+                                    plan_vel * (traj_optimizer::brakeWarpRateSlope(u) / T);
+        Eigen::Vector3d sp, sv, sa;
+        double yaw = la.yaw;
+        bool s_end = false;
+        uint64_t s_id = 0;
+        if (!sampleLastPublishedTrajectory(sigma, sp, sv, sa, yaw, s_end, s_id) || s_id != pc.traj_id)
+        {
+            yaw = cache_yaws.empty() ? la.yaw : cache_yaws.back();
+        }
+
+        trajectory_msgs::msg::MultiDOFJointTrajectoryPoint pt;
+        geometry_msgs::msg::Transform tf;
+        tf.translation.x = pos.x();
+        tf.translation.y = pos.y();
+        tf.translation.z = pos.z();
+        tf2::Quaternion q;
+        q.setRPY(0.0, 0.0, yaw);
+        tf.rotation = tf2::toMsg(q);
+        pt.transforms.push_back(tf);
+        geometry_msgs::msg::Twist tw;
+        tw.linear.x = vel.x();
+        tw.linear.y = vel.y();
+        tw.linear.z = vel.z();
+        pt.velocities.push_back(tw);
+        pt.time_from_start = rclcpp::Duration::from_seconds(t);
+        traj.points.push_back(pt);
+
+        if (!cache_positions.empty())
+        {
+            accum_len += (pos - cache_positions.back()).norm();
+        }
+        cache_positions.push_back(pos);
+        cache_velocities.push_back(vel);
+        cache_accelerations.push_back(acc);
+        cache_yaws.push_back(yaw);
+        cache_times.push_back(t);
+        cache_arclen.push_back(accum_len);
+    };
+    const double sample_dt = publishSampleDt();
+    for (double t = 0.0; t < T; t += sample_dt)
+    {
+        append_point(t);
+    }
+    append_point(T);
+    if (cache_positions.size() < 2)
+    {
+        why_not = "degenerate braking trajectory";
+        return false;
+    }
+
+    const Eigen::Vector3d stop = cache_positions.back();
+    RCLCPP_WARN(node_handle_->get_logger(),
+                "[Brake] Publishing braking trajectory along the executing plan: %zu points, %.2f s, "
+                "%.2f m, from [%.2f, %.2f, %.2f] at %.2f m/s to rest at [%.2f, %.2f, %.2f]",
+                traj.points.size(), T, accum_len, la.pos.x(), la.pos.y(), la.pos.z(), la.vel.norm(),
+                stop.x(), stop.y(), stop.z());
+    const rclcpp::Time t_pub(traj.header.stamp);
+    pub_trajectory_->publish(traj);
+    // The braked curve is the executing plan's own curve up to its stop
+    // point: no new corridor. The cache switches to it so that the lookahead
+    // follows the tracker along it; it has no corridor of its own, and none
+    // is needed, since nothing is planned before the robot is at rest.
+    const double effective_speed = accum_len / std::max(T, 1.0e-6);
+    cachePublishedTrajectory(std::move(cache_positions), std::move(cache_velocities),
+                             std::move(cache_accelerations), std::move(cache_yaws),
+                             std::move(cache_arclen), std::move(cache_times), effective_speed, t_pub);
+    published_corridor_ = PublishedCorridor{};
+    return true;
+}
+
 bool FFAPlannerNode::getPlanStartWithCommitment(Eigen::Vector3d &pos, double &yaw)
 {
     if (!getPlanStartState(pos, yaw, &plan_start_lookahead_))
@@ -6329,6 +7209,20 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
                     preview_plan.exec_path.begin() + 1,
                     preview_plan.exec_path.end());
     result.stitched_path_size = stitched.size();
+
+    // Same check as interpolateAndPublishTrajectory, for every route below.
+    if (path_prefix.empty())
+    {
+        std::string why;
+        if (!pathCertifiedNow(stitched, why))
+        {
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[%.*s][Publish] The searched path is no longer certified on the current map (%s): "
+                        "nothing is published, the next cycle searches again",
+                        static_cast<int>(log_prefix.size()), log_prefix.data(), why.c_str());
+            return false;
+        }
+    }
 
     traj_optimizer::VisibilityCell visibility_cell;
     if (!buildVisibilityAnchorCell(observation_viewpoint, visibility_target_world, visibility_cell))
@@ -6626,7 +7520,14 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
         // tracker must not have reached that point yet.
         const double latency = node_handle_->now().seconds() - plan_start_lookahead_.stamp_s;
         const double margin = lookahead_buffer_time_s_ - latency;
-        if (margin < 0.0)
+        if (plan_start_lookahead_.at_end || plan_start_lookahead_.vel.norm() <= 0.05)
+        {
+            // The start is where the executing trajectory ends: the robot
+            // waits there, so the plan cannot be late.
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[TrajOpt][Start] latency %.0f ms, start at rest", 1.0e3 * latency);
+        }
+        else if (margin < 0.0)
         {
             RCLCPP_WARN(node_handle_->get_logger(),
                         "[TrajOpt][Start] plan published %.0f ms after its lookahead sample, past the %.0f ms "
@@ -6671,10 +7572,56 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
 
 // Trajectory Interpolation & Publishing
 
+bool FFAPlannerNode::pathCertifiedNow(const std::vector<openvdb::Vec3d> &waypoints, std::string &why) const
+{
+    why.clear();
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const double growth_m = connect_astar_.corridorCubeGrowth() + path_shorten::kTouchPad;
+    const int delta = VDBMap::FRONTIER_INFLATION_DELTA;
+    char buf[200];
+    openvdb::Coord prev;
+    for (size_t i = 0; i < waypoints.size(); ++i)
+    {
+        const openvdb::Coord c = openvdb::Coord::round(tf->worldToIndex(waypoints[i]));
+        int val = 0;
+        const bool inflated = map_manager_->query_is_inflated_at_index(c, val) && val > 0;
+        if (i == 0)
+        {
+            if (inflated)
+            {
+                return true;  // leaving inflation: not judged here
+            }
+            prev = c;
+            continue;
+        }
+        if (inflated)
+        {
+            std::snprintf(buf, sizeof(buf),
+                          "point %zu of %zu [%.2f, %.2f, %.2f] lies in an inflated voxel (occ %d, frontier %d)",
+                          i, waypoints.size(), waypoints[i].x(), waypoints[i].y(), waypoints[i].z(),
+                          val % delta, val / delta);
+            why = buf;
+            return false;
+        }
+        if (!(c == prev) && !map_manager_->segment_clear_of_grown_inflated_index(prev, c, growth_m))
+        {
+            std::snprintf(buf, sizeof(buf),
+                          "segment %zu of %zu from [%.2f, %.2f, %.2f] to [%.2f, %.2f, %.2f] touches an inflated voxel",
+                          i, waypoints.size() - 1, waypoints[i - 1].x(), waypoints[i - 1].y(), waypoints[i - 1].z(),
+                          waypoints[i].x(), waypoints[i].y(), waypoints[i].z());
+            why = buf;
+            return false;
+        }
+        prev = c;
+    }
+    return true;
+}
+
 FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
     const std::vector<openvdb::Vec3d> &waypoints_in,
     double start_yaw, double final_yaw,
-    bool allow_optimization)
+    bool allow_optimization,
+    bool verify_certified)
 {
     PublishResult result;
     if (waypoints_in.size() < 2)
@@ -6683,7 +7630,22 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
         clearSfcDebugVis();
         return result;
     }
-    allow_optimization = allow_optimization && !disable_traj_opt_;
+    if (verify_certified)
+    {
+        std::string why;
+        if (!pathCertifiedNow(waypoints_in, why))
+        {
+            clearOptimizedTrajectoryVis();
+            clearSfcDebugVis();
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[Publish] The searched path is no longer certified on the current map (%s): nothing "
+                        "is published, the next cycle searches again",
+                        why.c_str());
+            return result;
+        }
+    }
+    const bool optimization_wanted = allow_optimization && !disable_traj_opt_;
+    allow_optimization = optimization_wanted;
     if (allow_optimization)
     {
         PublishResult opt_result = tryPublishOptimizedTrajectory(waypoints_in, start_yaw, final_yaw);
@@ -6691,6 +7653,10 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
         {
             return opt_result;
         }
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Publish] No optimized trajectory for a path of %zu points%s; publishing it interpolated "
+                    "(no dynamic feasibility, no corridor)",
+                    waypoints_in.size(), verify_certified ? " that passes the certified check" : "");
     }
     // A path from the committed end runs through the committed curve first.
     const std::vector<openvdb::Vec3d> waypoints = withCommittedPrefix(waypoints_in);
@@ -6904,7 +7870,7 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishStitchedTraje
     if (total_len < 1e-6 || split_len < 1e-6)
     {
         // Nothing before the viewpoint: the path starts there, at time 0.
-        result = interpolateAndPublishTrajectory(waypoints, start_yaw, final_yaw, false);
+        result = interpolateAndPublishTrajectory(waypoints, start_yaw, final_yaw, false, false);
         if (result.published)
         {
             result.anchor_time = 0.0;
@@ -7616,10 +8582,10 @@ void FFAPlannerNode::clearLookaheadVis()
 }
 
 // Frontier Intersection Detection
-// Walk guidance path from robot position, return the first inflated-frontier
-// or occ-blocked voxel plus the last strict-free voxel immediately before it.
-// Copies the path under lock, then checks the inflated grid under a separate
-// read lock so neither is held for long.
+// Walk the guidance path from its front and return the first inflated cube
+// it meets (frontier inflation: the hit; occupancy inflation: the path is
+// blocked), plus the last voxel on the path before it. The path up to that
+// voxel passes the line of sight of the strict shortener.
 
 FFAPlannerNode::SafeEdgeHitResult
 FFAPlannerNode::findFirstSafeEdgeHit(const std::vector<openvdb::Vec3d> &path_copy) const
@@ -7635,80 +8601,78 @@ FFAPlannerNode::findFirstSafeEdgeHit(const std::vector<openvdb::Vec3d> &path_cop
     std::shared_lock<std::shared_mutex> map_lk(map_manager_->get_map_mutex());
     openvdb::Int32Grid::ConstAccessor inf_acc = map_manager_->get_inflated_accessor();
 
-    bool have_last_strict_free = false;
-    openvdb::Coord last_strict_free_ijk(0, 0, 0);
-    auto attach_search_start = [&]()
+    // The path as voxels; consecutive duplicates stay, so a segment index
+    // here is a segment index of path_copy.
+    std::vector<openvdb::Coord> polyline;
+    polyline.reserve(path_copy.size());
+    for (const openvdb::Vec3d &p : path_copy)
     {
-        if (!have_last_strict_free)
-        {
-            return;
-        }
-        result.has_search_start = true;
-        result.search_start_ijk = last_strict_free_ijk;
-        result.search_start_world = grid_tf->indexToWorld(last_strict_free_ijk);
+        polyline.push_back(openvdb::Coord::round(grid_tf->worldToIndex(p)));
+    }
+
+    const double growth =
+        (connect_astar_.corridorCubeGrowth() + path_shorten::kTouchPad) / grid_tf->voxelSize()[0];
+    const auto inflation_of = [&](const openvdb::Coord &c)
+    {
+        int inflate_val = 0;
+        const bool active = map_manager_->query_is_inflated_at_index(c, inflate_val, inf_acc);
+        return active ? inflate_val : 0;
+    };
+    const auto inflated = [&](const openvdb::Coord &c)
+    {
+        return inflation_of(c) > 0;
+    };
+    const auto occ_inflated = [&](const openvdb::Coord &c)
+    {
+        return (inflation_of(c) % VDBMap::FRONTIER_INFLATION_DELTA) > 0;
     };
 
-    for (size_t seg = 0; seg + 1 < path_copy.size(); ++seg)
+    // The first inflated cube the polyline meets, with the line of sight of
+    // the strict shortener (guidance_hit.hpp): a segment through an edge or
+    // a vertex of an inflated cube meets it.
+    const guidance_hit::Result first = guidance_hit::firstHit(polyline, growth, inflated);
+    if (!first.hit)
     {
-        openvdb::Coord c0 = openvdb::Coord::round(grid_tf->worldToIndex(path_copy[seg]));
-        openvdb::Coord c1 = openvdb::Coord::round(grid_tf->worldToIndex(path_copy[seg + 1]));
+        return result;
+    }
 
-        const int dx = c1.x() - c0.x();
-        const int dy = c1.y() - c0.y();
-        const int dz = c1.z() - c0.z();
-        const int steps = std::max({std::abs(dx), std::abs(dy), std::abs(dz)});
-
-        const int t_end = (seg + 2 < path_copy.size()) ? steps - 1 : steps;
-
-        const double inv = (steps > 0) ? 1.0 / steps : 0.0;
-        const double sx = dx * inv;
-        const double sy = dy * inv;
-        const double sz = dz * inv;
-
-        for (int t = 0; t <= t_end; ++t)
+    openvdb::Coord cube = first.cube;
+    if (!occ_inflated(cube))
+    {
+        // An occupancy-inflated cube met at the same point as this
+        // frontier-inflated one decides: the path is blocked there.
+        openvdb::Coord frontier_cube, occ_cube;
+        double t_any = 0.0, t_occ = 0.0;
+        const openvdb::Coord &c0 = polyline[first.seg];
+        const openvdb::Coord &c1 = polyline[first.seg + 1];
+        if (ffa::firstGrownCubeOnSegment(c0, c1, growth, inflated, frontier_cube, t_any) &&
+            ffa::firstGrownCubeOnSegment(c0, c1, growth, occ_inflated, occ_cube, t_occ) &&
+            t_occ <= t_any)
         {
-            const openvdb::Coord vox(
-                c0.x() + static_cast<int>(std::round(sx * t)),
-                c0.y() + static_cast<int>(std::round(sy * t)),
-                c0.z() + static_cast<int>(std::round(sz * t)));
-
-            int inflate_val = 0;
-            bool active = map_manager_->query_is_inflated_at_index(vox, inflate_val, inf_acc);
-            bool has_occ = active && (inflate_val % VDBMap::FRONTIER_INFLATION_DELTA) > 0;
-            bool has_frontier = active && inflate_val >= VDBMap::FRONTIER_INFLATION_DELTA;
-
-            auto fill_hit_probe = [&]()
-            {
-                result.hit_idx = seg;
-                result.hit_pt = grid_tf->indexToWorld(vox);
-                result.hit_ijk = vox;
-                result.hit_inflate_val = active ? inflate_val : 0;
-                int below_val = 0;
-                const bool below_active = map_manager_->query_is_inflated_at_index(
-                    vox.offsetBy(0, 0, -1), below_val, inf_acc);
-                result.below_inflate_val = below_active ? below_val : 0;
-                attach_search_start();
-            };
-
-            if (has_occ)
-            {
-                result.path_blocked = true;
-                fill_hit_probe();
-                return result;
-            }
-
-            if (has_frontier)
-            {
-                result.safe_edge_reached = true;
-                fill_hit_probe();
-                return result;
-            }
-
-            have_last_strict_free = true;
-            last_strict_free_ijk = vox;
+            cube = occ_cube;
         }
     }
 
+    const int cube_val = inflation_of(cube);
+    result.hit_idx = first.seg;
+    result.hit_pt = grid_tf->indexToWorld(cube);
+    result.hit_ijk = cube;
+    result.hit_inflate_val = cube_val;
+    result.below_inflate_val = inflation_of(cube.offsetBy(0, 0, -1));
+    if (first.has_last_clear)
+    {
+        result.has_search_start = true;
+        result.search_start_ijk = first.last_clear;
+        result.search_start_world = grid_tf->indexToWorld(first.last_clear);
+    }
+    if ((cube_val % VDBMap::FRONTIER_INFLATION_DELTA) > 0)
+    {
+        result.path_blocked = true;
+    }
+    else
+    {
+        result.safe_edge_reached = true;
+    }
     return result;
 }
 

@@ -32,6 +32,13 @@ public:
     // EXHAUSTED, because contaminated branches may have been pruned once a
     // certified candidate was seen; the caller decides whether to restart.
     int resume(double budget_s);
+    // Time limit of a fresh search() while it has found no candidate of
+    // either label (the larger of this and max_search_time_). Deciding that
+    // the target has no viewpoint needs the open set to run empty
+    // (EXHAUSTED_NO_GOAL); a search cut by the ordinary limit decides
+    // nothing. Once a candidate is found the ordinary limit applies.
+    // <= 0: no separate limit. Does not apply to resume().
+    void setNoCandidateSearchTime(double seconds) { no_candidate_search_time_ = seconds; }
     bool hasSession() const { return session_valid_; }
     bool sessionMatches(const openvdb::Coord &start_pt,
                         const openvdb::Coord &target_unknown) const
@@ -218,6 +225,7 @@ private:
     openvdb::Coord session_start_{0, 0, 0};
     openvdb::Coord session_target_{0, 0, 0};
     bool certified_found_ = false;
+    double no_candidate_search_time_ = 0.0;
     LabelSearchNode *best_certified_goal_ = nullptr;
     LabelSearchNode *best_contaminated_goal_ = nullptr;
     int occ_shell_skip_vox_ = 2;
