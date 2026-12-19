@@ -6194,7 +6194,12 @@ void FFAPlannerNode::promotePreviewAnchorWithoutExtension(
     clearSecondaryFovPlanVis(layer);
     leaf.active_anchor_seed = promoted_anchor;
     leaf.active_viewpoint = promoted_anchor;
-    leaf.active_target_yaw = yawTowardTarget(promoted_anchor, visibility_target);
+    // The trajectory in flight ends at the promoted anchor with the yaw it
+    // was planned with. Keep that yaw: the arrival check compares against it,
+    // and no trajectory is published here that would turn the robot.
+    leaf.active_target_yaw = leaf.has_receding_preview_state
+                                 ? leaf.preview_next_anchor_yaw
+                                 : yawTowardTarget(promoted_anchor, visibility_target);
     leaf.has_active_plan = true;
     leaf.has_preview_plan = false;
     leaf.goal_traj_published = false;
