@@ -298,6 +298,13 @@ private:
         bool observe_dwell_valid = false;
         int observe_dwell_start_count = 0;
         int observe_failure_count = 0;
+        // Hitpoints of this context for which a child was already sent to a
+        // viewpoint meant to clear the whole hitpoint at once. One such
+        // attempt per hitpoint: after it the hitpoint is cleared by
+        // observing its unknowns one by one, and no further child is created
+        // for clearing it at once. Not inherited; an entry is dropped when
+        // its hitpoint is observed cleared.
+        ffa::RefutationMemory::HitpointSet direct_clear_tried;
 
         std::unique_ptr<SubgoalNode> child;
     };
@@ -936,15 +943,23 @@ private:
                                       const SafeEdgeHitResult &hit);
     void clearActivePlanHitSearchStart(SubgoalNode &node);
     bool isStrictFreeVoxel(const openvdb::Coord &coord) const;
-    // `leaf` is a child that reached its viewpoint and cannot go on with the
-    // hit it was created for. That hit belongs to the parent's context
-    // (Alg. 1: the child returns, Q_rej and H_exh of the hit are the
-    // parent's), so the child is removed and the parent goes on with it.
-    // viewpoint_failed: the observation from the child's viewpoint failed
-    // and no other viewpoint is left - the viewpoint is rejected in the
-    // parent's context and the child's memory handed up. False when `leaf`
-    // is not such a child; when true, `leaf` no longer exists.
-    bool returnChildAtViewpointToParent(SubgoalNode &leaf, bool viewpoint_failed, const char *why);
+    // A child exists for one viewpoint and one attempt there: it flies to
+    // its viewpoint (goal_pos) and, from it, either observes the unknown it
+    // was sent for or clears the parent's hit (anchor_point) at once. With
+    // the outcome of that attempt the child ends. The hit belongs to the
+    // parent's context (Alg. 1): which viewpoint or unknown comes next, and
+    // any further child for the hit, is decided there.
+    //
+    // childAtViewpointOnAssignment: `leaf` is a child standing at its
+    // viewpoint and working on the hit it was created for.
+    // returnChildAtViewpointToParent: removes such a child. The viewpoints
+    // from which it stood without resolving its unknown go to the parent
+    // with the lock on that unknown (they are excluded for that unknown
+    // only). Nothing is rejected: Q_rej holds viewpoints that cannot be
+    // reached, and this one was reached. False when `leaf` is not such a
+    // child; when true, `leaf` no longer exists.
+    bool childAtViewpointOnAssignment(const SubgoalNode &leaf) const;
+    bool returnChildAtViewpointToParent(SubgoalNode &leaf, const char *why);
     openvdb::Coord chooseTargetCentricSearchStart(const openvdb::Vec3d &target_hit,
                                                   const openvdb::Vec3d &search_anchor) const;
     bool selectGoalFromSet(const openvdb::Vec3d &start_world,

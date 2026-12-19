@@ -1044,6 +1044,7 @@ FFAPlannerNode::SubgoalNode *FFAPlannerNode::createOrUpdateChildSubgoal(
     child->assigned_has_unknown = false;
     child->assigned_unknown = openvdb::Coord(0, 0, 0);
     child->assigned_unknown_hitpoint = HitpointKey{};
+    child->direct_clear_tried.clear();
     child->has_certified_guidance_start = false;
     child->certified_guidance_start_ijk = openvdb::Coord(0, 0, 0);
     child->certified_guidance_start_world = openvdb::Vec3d(0, 0, 0);
@@ -1665,6 +1666,10 @@ void FFAPlannerNode::localTimerCallback()
             SubgoalNode *node = root_subgoal_.get();
             while (node)
             {
+                for (auto it = node->direct_clear_tried.begin(); it != node->direct_clear_tried.end();)
+                {
+                    it = isHitpointKeyCleared(*it) ? node->direct_clear_tried.erase(it) : std::next(it);
+                }
                 if (invalidateClearedRejections(*node))
                 {
                     occlusion_analyzer_.reset();
@@ -1894,7 +1899,14 @@ void FFAPlannerNode::localTimerCallback()
                 if (isHitPointCleared(leaf->active_plan_hit_point))
                 {
                     const uint64_t leaf_id = leaf->node_id;
-                    const bool remove_leaf = (leaf->type != SubgoalType::ROOT_GOAL);
+                    // A child is done when the hit it was created for is
+                    // cleared. A hit on its own guidance being cleared is
+                    // ordinary progress: it goes on along that guidance,
+                    // like the root does.
+                    const bool remove_leaf =
+                        leaf->type != SubgoalType::ROOT_GOAL &&
+                        canonicalizeHitpoint(leaf->active_plan_hit_point) ==
+                            canonicalizeHitpoint(leaf->anchor_point);
                     RCLCPP_INFO(node_handle_->get_logger(),
                                 "[Local] Hit point [%.2f, %.2f, %.2f] cleared, re-planning",
                                 leaf->active_plan_hit_point.x(), leaf->active_plan_hit_point.y(), leaf->active_plan_hit_point.z());
@@ -2291,8 +2303,36 @@ void FFAPlannerNode::localTimerCallback()
                 break;
             }
 
+            // One child per hitpoint for clearing it at once. After that
+            // attempt the hitpoint is cleared by observing its unknowns one
+            // by one (a viewpoint the robot reaches on a certified path
+            // needs no child and is still used above).
+            const auto observe_instead_of_another_child = [&]() -> bool
+            {
+                if (leaf->direct_clear_tried.count(canonicalizeHitpoint(hit.hit_pt)) == 0)
+                {
+                    return false;
+                }
+                RCLCPP_INFO(node_handle_->get_logger(),
+                            "[Subgoal] A child was already sent to clear hit [%.2f, %.2f, %.2f] of %s node %llu at "
+                            "once; no second one to viewpoint [%.2f, %.2f, %.2f], observing its unknowns instead",
+                            hit.hit_pt.x(), hit.hit_pt.y(), hit.hit_pt.z(),
+                            subgoalTypeStr(leaf->type),
+                            static_cast<unsigned long long>(leaf->node_id),
+                            vp1_viewpoint.x(), vp1_viewpoint.y(), vp1_viewpoint.z());
+                cache_active_hit_search_start(*leaf);
+                clearCandidateSetVis(CandidateSetVisKind::FOV);
+                handleOccludedFrontier(*leaf, vis_layer);
+                needs_escape_corridor_ = false;
+                return true;
+            };
+
             if (vp1_state != FovCandidateState::CERTIFIED)
             {
+                if (observe_instead_of_another_child())
+                {
+                    break;
+                }
                 publish_fov_candidate_snapshot(vp1_candidate_snapshot);
                 if (!activateFovClearSubgoal(*leaf, &hit, hit.hit_pt, vp1_viewpoint, vp1_target_yaw,
                                              effective_plan_start_pos, plan_start_yaw))
@@ -2371,6 +2411,10 @@ void FFAPlannerNode::localTimerCallback()
             }
             if (!primary_access_ok)
             {
+                if (observe_instead_of_another_child())
+                {
+                    break;
+                }
                 if (!activateFovClearSubgoal(*leaf, &hit, hit.hit_pt, vp1_viewpoint, vp1_target_yaw,
                                              effective_plan_start_pos, plan_start_yaw))
                 {
@@ -2737,6 +2781,7 @@ void FFAPlannerNode::localTimerCallback()
                     leaf->active_target_yaw = leaf->goal_yaw;
                     leaf->active_plan_hit_point = leaf->anchor_point;
                     leaf->at_viewpoint_for_anchor = true;
+                    resetObserveArrivalCounters(*leaf);
                     // Back to what the parent asked for: the hits met on the
                     // way here used the same working fields.
                     const HitpointKey anchor_key = canonicalizeHitpoint(leaf->anchor_point);
@@ -2861,6 +2906,50 @@ bool FFAPlannerNode::observeGeometryOkFromPose(const Eigen::Vector3d &robot_pos,
 void FFAPlannerNode::handleObserveDwell(SubgoalNode &leaf, VisLayer layer,
                                         const Eigen::Vector3d &robot_pos)
 {
+    if (childAtViewpointOnAssignment(leaf))
+    {
+        // One attempt from this viewpoint, then the child ends whatever the
+        // outcome. (The hit being cleared is caught before this is called.)
+        const HitpointKey anchor_key = canonicalizeHitpoint(leaf.anchor_point);
+        if (leaf.has_locked_unknown && !(leaf.locked_unknown_hitpoint == anchor_key))
+        {
+            releaseObserveLock(leaf); // left over from a hit on the way here
+        }
+        if (!leaf.has_locked_unknown)
+        {
+            // Sent to clear the hit at once: give the map the same number of
+            // updates an observation gets, then conclude.
+            const int map_count = map_manager_->get_occu_update_count();
+            if (!leaf.observe_dwell_valid)
+            {
+                leaf.observe_dwell_valid = true;
+                leaf.observe_dwell_start_count = map_count;
+                RCLCPP_INFO(node_handle_->get_logger(),
+                            "[Subgoal] Child node %llu at its viewpoint [%.2f, %.2f, %.2f] for hit "
+                            "[%.2f, %.2f, %.2f]: waiting %d map update(s) for the hit to clear",
+                            static_cast<unsigned long long>(leaf.node_id),
+                            leaf.goal_pos.x(), leaf.goal_pos.y(), leaf.goal_pos.z(),
+                            leaf.anchor_point.x(), leaf.anchor_point.y(), leaf.anchor_point.z(),
+                            observe_dwell_map_updates_);
+                return;
+            }
+            if (map_count - leaf.observe_dwell_start_count < observe_dwell_map_updates_)
+            {
+                return;
+            }
+            returnChildAtViewpointToParent(leaf, "its viewpoint did not clear the hit");
+            return;
+        }
+        if (!isVoxelUnknown(leaf.locked_unknown))
+        {
+            returnChildAtViewpointToParent(
+                leaf, "the unknown it was sent to observe is resolved and the hit is not cleared yet");
+            return;
+        }
+        // Still unknown: dwell below; a failed dwell ends the child in
+        // handleObserveFailure.
+    }
+
     if (!leaf.has_locked_unknown)
     {
         // First arrival at a clearing/observe viewpoint with the hit still
@@ -2949,6 +3038,13 @@ void FFAPlannerNode::handleObserveFailure(SubgoalNode &leaf, VisLayer layer, con
                 leaf.active_viewpoint.x(), leaf.active_viewpoint.y(), leaf.active_viewpoint.z(),
                 reason, leaf.observe_failure_count, leaf.observe_failed_voxels.size());
 
+    // A child at its viewpoint had this one attempt: the parent picks what
+    // comes next for the hit, with this viewpoint excluded for the unknown.
+    if (returnChildAtViewpointToParent(leaf, "the observation from its viewpoint left the unknown unresolved"))
+    {
+        return;
+    }
+
     Eigen::Vector3d plan_start_pos;
     double plan_start_yaw = 0.0;
     if (!getPlanStartWithCommitment(plan_start_pos, plan_start_yaw))
@@ -3035,13 +3131,7 @@ void FFAPlannerNode::handleObserveFailure(SubgoalNode &leaf, VisLayer layer, con
             if (observe_astar_.getLastGoalSearchStopReason() == GoalSearchStopReason::EXHAUSTED_NO_GOAL)
             {
                 // Every admissible candidate for the locked u has been tried
-                // (or none exists): treat like a planning refutation. Of a
-                // child at its viewpoint this is the failure of that child.
-                if (returnChildAtViewpointToParent(
-                        leaf, true, "the observation from its viewpoint failed and no other viewpoint is left"))
-                {
-                    return;
-                }
+                // (or none exists): treat like a planning refutation.
                 markHitpointExhausted(leaf, canonicalizeHitpoint(leaf.active_plan_hit_point),
                                       "locked unknown: all observe viewpoints failed or none");
             }
@@ -3095,7 +3185,11 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
         clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
         clearObserveFrustumVis();
         const uint64_t leaf_id = leaf.node_id;
-        const bool remove_leaf = (leaf.type != SubgoalType::ROOT_GOAL);
+        // Only a child working on the hit it was created for ends here; for
+        // a hit on its own guidance it replans along that guidance.
+        const bool remove_leaf =
+            leaf.type != SubgoalType::ROOT_GOAL &&
+            hitpoint == canonicalizeHitpoint(leaf.anchor_point);
         pruneSubgoalChildren(leaf);
         clearNodeExecutionState(leaf);
         occlusion_analyzer_.reset();
@@ -3206,12 +3300,6 @@ void FFAPlannerNode::handleOccludedFrontier(SubgoalNode &leaf, VisLayer layer)
                     obs_ms);
         if (stop_reason == GoalSearchStopReason::EXHAUSTED_NO_GOAL)
         {
-            // A child at its viewpoint has nothing left to do for the hit;
-            // whether the hit is exhausted is for the parent to conclude.
-            if (returnChildAtViewpointToParent(leaf, false, "no viewpoint for the next unknown of the hit"))
-            {
-                return;
-            }
             markHitpointExhausted(leaf, hitpoint, "sampled witness unknown exhausted");
         }
         return;
@@ -3396,6 +3484,12 @@ bool FFAPlannerNode::selectAndPublishObserveViewpoint(SubgoalNode &leaf,
 
     if (selected_label == ReachLabel::CONTAMINATED)
     {
+        // A further child for the hit is created by the context the hit
+        // belongs to, never by a child standing at its viewpoint for it.
+        if (returnChildAtViewpointToParent(leaf, "another viewpoint is needed for the hit"))
+        {
+            return false;
+        }
         SubgoalNode *parent = &leaf;
         const bool parent_has_search_start = leaf.active_plan_has_search_start;
         const openvdb::Coord parent_search_start_ijk = leaf.active_plan_search_start_ijk;
@@ -3843,15 +3937,17 @@ bool FFAPlannerNode::markViewpointRejected(SubgoalNode &context,
     return context.rejectViewpoint(viewpoint_ijk, hitpoint);
 }
 
-bool FFAPlannerNode::returnChildAtViewpointToParent(SubgoalNode &leaf, bool viewpoint_failed, const char *why)
+bool FFAPlannerNode::childAtViewpointOnAssignment(const SubgoalNode &leaf) const
 {
-    if (leaf.type == SubgoalType::ROOT_GOAL || !leaf.at_viewpoint_for_anchor || !root_subgoal_)
-    {
-        return false;
-    }
     // Only for the hit the child was created for; a hit on the child's own
     // guidance is the child's.
-    if (!(canonicalizeHitpoint(leaf.active_plan_hit_point) == canonicalizeHitpoint(leaf.anchor_point)))
+    return leaf.type != SubgoalType::ROOT_GOAL && leaf.at_viewpoint_for_anchor &&
+           canonicalizeHitpoint(leaf.active_plan_hit_point) == canonicalizeHitpoint(leaf.anchor_point);
+}
+
+bool FFAPlannerNode::returnChildAtViewpointToParent(SubgoalNode &leaf, const char *why)
+{
+    if (!root_subgoal_ || !childAtViewpointOnAssignment(leaf))
     {
         return false;
     }
@@ -3862,26 +3958,32 @@ bool FFAPlannerNode::returnChildAtViewpointToParent(SubgoalNode &leaf, bool view
     }
     const uint64_t leaf_id = leaf.node_id;
     RCLCPP_WARN(node_handle_->get_logger(),
-                "[Subgoal] Child node %llu at its viewpoint [%.2f, %.2f, %.2f] cannot go on with hit "
-                "[%.2f, %.2f, %.2f] of parent node %llu (%s): removing it and returning to the parent%s",
+                "[Subgoal] Child node %llu at its viewpoint [%.2f, %.2f, %.2f] is done with hit "
+                "[%.2f, %.2f, %.2f] of parent node %llu (%s): removing it, the parent goes on with the hit",
                 static_cast<unsigned long long>(leaf_id),
                 leaf.goal_pos.x(), leaf.goal_pos.y(), leaf.goal_pos.z(),
                 leaf.anchor_point.x(), leaf.anchor_point.y(), leaf.anchor_point.z(),
-                static_cast<unsigned long long>(parent->node_id), why,
-                viewpoint_failed ? ", where the viewpoint is rejected" : "");
-    // Viewpoints the robot stood at without resolving the unknown stay
-    // excluded when the parent goes on with the same unknown.
-    if (parent->has_locked_unknown && leaf.has_locked_unknown &&
-        parent->locked_unknown == leaf.locked_unknown &&
-        parent->locked_unknown_hitpoint == leaf.locked_unknown_hitpoint)
+                static_cast<unsigned long long>(parent->node_id), why);
+    // The parent goes on with the same unknown while it is unresolved; the
+    // viewpoints the robot stood at without resolving it stay excluded for
+    // that unknown. This is not a rejection of the viewpoint.
+    const HitpointKey anchor_key = canonicalizeHitpoint(leaf.anchor_point);
+    if (leaf.has_locked_unknown && leaf.locked_unknown_hitpoint == anchor_key &&
+        isVoxelUnknown(leaf.locked_unknown))
     {
+        const bool same_lock = parent->has_locked_unknown &&
+                               parent->locked_unknown == leaf.locked_unknown &&
+                               parent->locked_unknown_hitpoint == leaf.locked_unknown_hitpoint;
+        if (!same_lock)
+        {
+            releaseObserveLock(*parent);
+            parent->has_locked_unknown = true;
+            parent->locked_unknown = leaf.locked_unknown;
+            parent->locked_unknown_hitpoint = leaf.locked_unknown_hitpoint;
+        }
         parent->observe_failed_voxels.insert(leaf.observe_failed_voxels.begin(),
                                              leaf.observe_failed_voxels.end());
         parent->observe_failure_count = std::max(parent->observe_failure_count, leaf.observe_failure_count);
-    }
-    if (viewpoint_failed)
-    {
-        markParentViewpointRejected(leaf);  // also hands the child's memory up
     }
     clearCandidateSetVis(CandidateSetVisKind::OBSERVE);
     clearObserveFrustumVis();
@@ -4888,6 +4990,9 @@ bool FFAPlannerNode::activateFovClearSubgoal(SubgoalNode &parent,
                     viewpoint.x(), viewpoint.y(), viewpoint.z());
         return false;
     }
+
+    // This is the one attempt for the hitpoint, however it ends.
+    parent.direct_clear_tried.insert(canonicalizeHitpoint(target_hit));
 
     SubgoalNode *child = createOrUpdateChildSubgoal(
         parent, SubgoalType::FOV_CLEAR, target_hit, viewpoint, target_yaw);
