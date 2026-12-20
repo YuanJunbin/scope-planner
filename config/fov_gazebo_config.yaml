@@ -159,6 +159,10 @@
     view_wall_margin: 0.2
     occ_inflation_traversal: true
     occ_inflation_cost_multiplier: 20.0
+    # Soft standoff: in the fov/observe/connect searches every step out of a
+    # voxel that has an occupied-inflated 26-neighbour costs this many times
+    # more. Feasibility is unchanged; guidance searches do not use it. 1.0 = off.
+    clearance_soft_cost_multiplier: 2.0
 
     # Trajectory optimizer (GCOPTER-style backend on top of searched path)
     traj_opt.corridor_progress: 1.0
