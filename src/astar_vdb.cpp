@@ -44,6 +44,11 @@ inline bool occupancyInflated(int inflate_val)
 // committing the full cap up front (the global search cap is millions).
 constexpr int kInitialArenaReserve = 1 << 16;
 
+// A search that grew past this many nodes gives its memory back on reset():
+// the cap of the guidance searches is large enough for several of them to
+// hold tens of gigabytes between them otherwise.
+constexpr std::size_t kArenaReleaseThreshold = std::size_t{1} << 24;
+
 } // namespace
 
 Astar::Astar()
@@ -71,6 +76,13 @@ void Astar::initialize(std::shared_ptr<VDBMap> &map_manager,
 
 void Astar::reset()
 {
+    if (nodes_.capacity() > kArenaReleaseThreshold)
+    {
+        std::vector<GridNode>().swap(nodes_);
+        nodes_.reserve(static_cast<size_t>(std::max(0, std::min(node_cap_, kInitialArenaReserve))));
+        decltype(frontier_by_coord_)().swap(frontier_by_coord_);
+        decltype(expanded_)().swap(expanded_);
+    }
     nodes_.clear();
     frontier_by_coord_.clear();
     expanded_.clear();

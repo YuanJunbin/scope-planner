@@ -483,7 +483,7 @@ void FFAPlannerNode::setup_parameters()
     param_set("continuation_horizon", 1.0, continuation_horizon_);
     param_set("continuation_dt", 0.1, continuation_dt_);
 
-    param_set("global_astar_allocate_num", 5000000, global_astar_allocate_num_);
+    param_set("global_astar_allocate_num", 300000000, global_astar_allocate_num_);
     param_set("global_astar_max_search_time", 0.0, global_astar_max_search_time_);
     param_set("global_astar_lambda_heu", 1.0, global_astar_lambda_heu_);
     param_set("clearance_soft_cost_multiplier", 1.0, clearance_soft_cost_multiplier_);
@@ -808,8 +808,14 @@ FFAPlannerNode::GuidanceOutcome FFAPlannerNode::classifyGuidanceFailure(
         return GuidanceOutcome::NO_PATH;
     }
     if (reason == Astar::SearchFailureReason::TIME_LIMIT)
+    if (reason == Astar::SearchFailureReason::NODE_POOL_EXHAUSTED ||
+        (reason == Astar::SearchFailureReason::TIME_LIMIT &&
+         budget_scale.load() >= kMaxGuidanceBudgetScale))
     {
-        const double scale = std::min(budget_scale.load() * 2.0, 1024.0);
+        return GuidanceOutcome::OUT_OF_BUDGET;
+    }
+    {
+        const double scale = std::min(budget_scale.load() * 2.0, kMaxGuidanceBudgetScale);
         budget_scale.store(scale);
         RCLCPP_WARN(node_handle_->get_logger(),
                     "[%s] Guidance search cut by its time limit after %d expansions: nothing is "
@@ -827,6 +833,19 @@ FFAPlannerNode::GuidanceOutcome FFAPlannerNode::classifyGuidanceFailure(
 }
 
 FFAPlannerNode::GuidanceOutcome FFAPlannerNode::planGuidanceToSubgoal(SubgoalNode &node,
+void FFAPlannerNode::giveUpGoalOutOfBudget(const char *who, const Astar &astar)
+{
+    RCLCPP_ERROR(node_handle_->get_logger(),
+                 "[%s] Guidance search stopped without a result (%s, %d expansions) on the largest budget "
+                 "there is (%d nodes, %.0f s): the region the optimistic search can enter is larger than "
+                 "that, so repeating the search decides nothing. Giving up the goal. This is NOT a proof "
+                 "that the goal is unreachable",
+                 who, astar.getLastFailureReasonString(), astar.getLastExpansions(),
+                 global_astar_allocate_num_, global_astar_max_search_time_ * kMaxGuidanceBudgetScale);
+    goal_reach_status_.store(GoalReachStatus::FAILED);
+    global_status_.store(GlobalStatus::IDLE);
+}
+
                                                                       const Eigen::Vector3d &robot_pos)
 {
     openvdb::math::Transform::ConstPtr grid_tf = map_manager_->get_grid_transform();
@@ -902,6 +921,11 @@ FFAPlannerNode::GuidanceOutcome FFAPlannerNode::planGuidanceToSubgoal(SubgoalNod
             requestBrakeForSlowPlanning("subgoal guidance search cut by its time limit");
         }
         subgoal_guidance_astar_.clearExtraBlockedVoxels();
+        else if (outcome == GuidanceOutcome::OUT_OF_BUDGET)
+        {
+            // The local loop leaves NAVIGATING on its next tick.
+            giveUpGoalOutOfBudget("Subgoal", subgoal_guidance_astar_);
+        }
         node.guidance_path_raw.clear();
         node.guidance_path_short.clear();
         return outcome;
@@ -1487,6 +1511,11 @@ void FFAPlannerNode::globalPlannerLoop()
             }
         }
         else if (outcome == GuidanceOutcome::UNDECIDED)
+        else if (outcome == GuidanceOutcome::OUT_OF_BUDGET)
+        {
+            global_astar_.clearExtraBlockedVoxels();
+            giveUpGoalOutOfBudget("Global", global_astar_);
+        }
         {
             // Not a proof that the goal is unreachable, so it is not reported
             // as one. The search is requested again; a new goal takes over.
@@ -1795,14 +1824,57 @@ void FFAPlannerNode::localTimerCallback()
         }
 
         if (leaf->type != SubgoalType::ROOT_GOAL &&
+        // A child whose goal the robot already stands on has arrived, whatever
+        // its guidance looks like (its own child was sent to the same
+        // viewpoint and has just returned, say): it takes up its assignment
+        // here. At most a turn to the yaw of the goal is missing.
+        if (leaf->type != SubgoalType::ROOT_GOAL && !leaf->has_active_plan &&
+            !leaf->at_viewpoint_for_anchor)
+        {
+            const Eigen::Vector3d leaf_goal(leaf->goal_pos.x(), leaf->goal_pos.y(), leaf->goal_pos.z());
+            if ((robot_pos - leaf_goal).norm() < viewpoint_reach_tol_ &&
+                (plan_start_pos - leaf_goal).norm() < viewpoint_reach_tol_)
+            {
+                const double yaw_err = wrapToPi(robot_yaw - leaf->goal_yaw);
+                if (std::fabs(yaw_err) > yaw_reach_tol_)
+                {
+                    const std::vector<openvdb::Vec3d> turn_path = {
+                        openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z()),
+                        leaf->goal_pos};
+                    if (!interpolateAndPublishTrajectory(turn_path, plan_start_yaw, leaf->goal_yaw).published)
+                    {
+                        RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 2000,
+                                             "[Subgoal] Node %llu: the robot stands on its goal [%.2f, %.2f, %.2f] "
+                                             "but the turn to its yaw (%.1f deg off) could not be published; "
+                                             "trying again",
+                                             static_cast<unsigned long long>(leaf->node_id),
+                                             leaf->goal_pos.x(), leaf->goal_pos.y(), leaf->goal_pos.z(),
+                                             yaw_err * 180.0 / M_PI);
+                        break;
+                    }
+                }
+                RCLCPP_INFO(node_handle_->get_logger(),
+                            "[Subgoal] The robot already stands on the goal [%.2f, %.2f, %.2f] of node %llu "
+                            "(%.2f m, yaw %.1f deg off%s): no guidance needed",
+                            leaf->goal_pos.x(), leaf->goal_pos.y(), leaf->goal_pos.z(),
+                            static_cast<unsigned long long>(leaf->node_id),
+                            (robot_pos - leaf_goal).norm(), yaw_err * 180.0 / M_PI,
+                            std::fabs(yaw_err) > yaw_reach_tol_ ? ", turning" : "");
+                takeUpAssignmentAtGoal(*leaf);
+                break;
+            }
+        }
+
             (leaf->guidance_path_raw.empty() || leaf->guidance_path_short.empty()))
         {
             const GuidanceOutcome leaf_guidance =
                 planGuidanceToSubgoal(*leaf, effective_plan_start_pos);
-            if (leaf_guidance == GuidanceOutcome::UNDECIDED)
+            if (leaf_guidance == GuidanceOutcome::UNDECIDED ||
+                leaf_guidance == GuidanceOutcome::OUT_OF_BUDGET)
             {
                 // Incomplete tick: the node stays and its guidance is
-                // searched again on the next tick.
+                // searched again on the next tick (unless the goal was
+                // given up).
                 break;
             }
             if (leaf_guidance == GuidanceOutcome::NO_PATH)
@@ -2036,10 +2108,12 @@ void FFAPlannerNode::localTimerCallback()
                     map_manager_->get_grid_transform()->worldToIndex(leaf->guidance_origin_world));
                 const GuidanceOutcome replan_outcome =
                     planGuidanceToSubgoal(*leaf, subgoal_guidance_start);
-                if (replan_outcome == GuidanceOutcome::UNDECIDED)
+                if (replan_outcome == GuidanceOutcome::UNDECIDED ||
+                    replan_outcome == GuidanceOutcome::OUT_OF_BUDGET)
                 {
                     // Incomplete tick: the node stays without guidance, which
-                    // is searched again on the next tick.
+                    // is searched again on the next tick (unless the goal was
+                    // given up).
                 }
                 else if (replan_outcome == GuidanceOutcome::NO_PATH)
                 {
@@ -2777,44 +2851,7 @@ void FFAPlannerNode::localTimerCallback()
                                 "[Subgoal] Reached node %llu staging pose [%.2f, %.2f, %.2f], activating local clear/observe phase",
                                 static_cast<unsigned long long>(leaf->node_id),
                                 leaf->goal_pos.x(), leaf->goal_pos.y(), leaf->goal_pos.z());
-                    leaf->active_viewpoint = leaf->goal_pos;
-                    leaf->active_target_yaw = leaf->goal_yaw;
-                    leaf->active_plan_hit_point = leaf->anchor_point;
-                    leaf->at_viewpoint_for_anchor = true;
-                    resetObserveArrivalCounters(*leaf);
-                    // Back to what the parent asked for: the hits met on the
-                    // way here used the same working fields.
-                    const HitpointKey anchor_key = canonicalizeHitpoint(leaf->anchor_point);
-                    if (leaf->assigned_has_search_start)
-                    {
-                        leaf->active_plan_has_search_start = true;
-                        leaf->active_plan_search_start_ijk = leaf->assigned_search_start_ijk;
-                        leaf->active_plan_search_start_world = leaf->assigned_search_start_world;
-                    }
-                    const bool lock_is_assignment =
-                        leaf->has_locked_unknown && leaf->locked_unknown_hitpoint == anchor_key;
-                    if (leaf->assigned_has_unknown && leaf->assigned_unknown_hitpoint == anchor_key &&
-                        !lock_is_assignment)
-                    {
-                        releaseObserveLock(*leaf);
-                        leaf->has_locked_unknown = true;
-                        leaf->locked_unknown = leaf->assigned_unknown;
-                        leaf->locked_unknown_hitpoint = leaf->assigned_unknown_hitpoint;
-                    }
-                    RCLCPP_INFO(node_handle_->get_logger(),
-                                "[Subgoal] Node %llu takes up its assignment for hit [%.2f, %.2f, %.2f]: search "
-                                "start %s, unknown to resolve %s",
-                                static_cast<unsigned long long>(leaf->node_id),
-                                leaf->anchor_point.x(), leaf->anchor_point.y(), leaf->anchor_point.z(),
-                                leaf->active_plan_has_search_start ? "restored" : "none",
-                                leaf->has_locked_unknown ? "set" : "none");
-                    leaf->has_active_plan = true;
-                    // The optimistic guidance-to-staging trajectory for this
-                    // subgoal has already been executed. Keep this latched so
-                    // that transient local-phase state drops do not republish
-                    // the same short staging trajectory.
-                    leaf->goal_traj_published = true;
-                    leaf->status = SubgoalStatus::ACTIVE;
+                    takeUpAssignmentAtGoal(*leaf);
                     break;
                 }
             }
@@ -4266,6 +4303,49 @@ bool FFAPlannerNode::buildTargetCentricFovPlan(const SubgoalNode &context,
         });
 
     fov_astar_.reset();
+void FFAPlannerNode::takeUpAssignmentAtGoal(SubgoalNode &leaf)
+{
+    leaf.active_viewpoint = leaf.goal_pos;
+    leaf.active_target_yaw = leaf.goal_yaw;
+    leaf.active_plan_hit_point = leaf.anchor_point;
+    leaf.at_viewpoint_for_anchor = true;
+    leaf.has_preview_plan = false;
+    leaf.has_receding_preview_state = false;
+    resetObserveArrivalCounters(leaf);
+    // Back to what the parent asked for: the hits met on the way here used
+    // the same working fields.
+    const HitpointKey anchor_key = canonicalizeHitpoint(leaf.anchor_point);
+    if (leaf.assigned_has_search_start)
+    {
+        leaf.active_plan_has_search_start = true;
+        leaf.active_plan_search_start_ijk = leaf.assigned_search_start_ijk;
+        leaf.active_plan_search_start_world = leaf.assigned_search_start_world;
+    }
+    const bool lock_is_assignment =
+        leaf.has_locked_unknown && leaf.locked_unknown_hitpoint == anchor_key;
+    if (leaf.assigned_has_unknown && leaf.assigned_unknown_hitpoint == anchor_key &&
+        !lock_is_assignment)
+    {
+        releaseObserveLock(leaf);
+        leaf.has_locked_unknown = true;
+        leaf.locked_unknown = leaf.assigned_unknown;
+        leaf.locked_unknown_hitpoint = leaf.assigned_unknown_hitpoint;
+    }
+    RCLCPP_INFO(node_handle_->get_logger(),
+                "[Subgoal] Node %llu takes up its assignment for hit [%.2f, %.2f, %.2f]: search "
+                "start %s, unknown to resolve %s",
+                static_cast<unsigned long long>(leaf.node_id),
+                leaf.anchor_point.x(), leaf.anchor_point.y(), leaf.anchor_point.z(),
+                leaf.active_plan_has_search_start ? "restored" : "none",
+                leaf.has_locked_unknown ? "set" : "none");
+    leaf.has_active_plan = true;
+    // The trajectory to the goal has been flown (or was never needed). Keep
+    // this latched so that a drop of the local-phase state does not publish
+    // it again.
+    leaf.goal_traj_published = true;
+    leaf.status = SubgoalStatus::ACTIVE;
+}
+
     const auto t0 = std::chrono::steady_clock::now();
     const int result = fov_astar_.search(search_start_ijk, target_ijk);
     elapsed_ms_out = std::chrono::duration<double, std::milli>(

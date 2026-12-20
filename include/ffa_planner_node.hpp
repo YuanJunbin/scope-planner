@@ -487,7 +487,7 @@ private:
     double local_timer_period_ = 0.1;
 
     // A* config (loaded from yaml, fed to AstarParams)
-    int global_astar_allocate_num_ = 5000000;
+    int global_astar_allocate_num_ = 300000000;
     double global_astar_max_search_time_ = 0.0;
     // Time limit multipliers of the two guidance searches (global thread /
     // local timer). Doubled each time the search is cut by its limit, back
@@ -648,14 +648,23 @@ private:
     void refreshRootSubgoalGoal();
     bool refreshRootSubgoalGuidance();
     // How a guidance search ended. Only a search that ran its open set empty
-    // proves that no path exists (NO_PATH). One cut by its time limit or by
-    // the node pool decides nothing (UNDECIDED): nothing may be recorded from
-    // it, and it is repeated with a larger time limit.
-    enum class GuidanceOutcome { FOUND, NO_PATH, UNDECIDED };
+    // proves that no path exists (NO_PATH). One cut by its time limit decides
+    // nothing (UNDECIDED): nothing may be recorded from it, and it is
+    // repeated with a larger time limit. One that used the whole node pool,
+    // or was cut at the largest time limit, cannot be decided by repeating it
+    // (OUT_OF_BUDGET): the region the optimistic search can enter is larger
+    // than the budget, typically because it is not bounded. Nothing is
+    // recorded from it either; the goal is given up (giveUpGoalOutOfBudget).
+    enum class GuidanceOutcome { FOUND, NO_PATH, UNDECIDED, OUT_OF_BUDGET };
+    static constexpr double kMaxGuidanceBudgetScale = 1024.0;
+    // Ends the pursuit of the current goal after an OUT_OF_BUDGET guidance
+    // search. Reported as a failed goal; it is not a proof of unreachability.
+    void giveUpGoalOutOfBudget(const char *who, const Astar &astar);
     GuidanceOutcome planGuidanceToSubgoal(SubgoalNode &node,
                                           const Eigen::Vector3d &robot_pos);
     // Classifies a failed guidance search of `astar` and, if it was cut by
-    // its time limit, doubles `budget_scale` for the next search.
+    // a time limit below the largest one, doubles `budget_scale` for the
+    // next search.
     GuidanceOutcome classifyGuidanceFailure(const Astar &astar, std::atomic<double> &budget_scale,
                                             const char *who);
     // Connect search to a certified-guidance target failed: publish nothing,
@@ -979,6 +988,9 @@ private:
                              std::string *failure_reason_out = nullptr);
     bool selectLowestCostGoalFromSet(const std::vector<SearchGoalCandidate> &goal_set,
                                      openvdb::Coord &selected_goal_ijk) const;
+    // takeUpAssignmentAtGoal: the robot is at the viewpoint of `leaf`; from
+    // here the node works on the hit and the unknown it was created for.
+    void takeUpAssignmentAtGoal(SubgoalNode &leaf);
     HitpointKey canonicalizeHitpoint(const openvdb::Vec3d &hit_pt) const;
     // Rejections are recorded under the hitpoint the context was trying to
     // clear and filter the candidates of that hitpoint only (until the

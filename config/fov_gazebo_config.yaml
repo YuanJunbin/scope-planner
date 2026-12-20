@@ -69,7 +69,7 @@
     lookahead_progress_driven: false
 
     # Global A* (optimistic guidance path, event-driven, unlimited search)
-    global_astar_allocate_num:     5000000
+    global_astar_allocate_num:     300000000  # nodes; about 130 bytes each when used
     global_astar_max_search_time:  1.0    # <= 0 means unlimited
     global_astar_lambda_heu:       1.0
 
