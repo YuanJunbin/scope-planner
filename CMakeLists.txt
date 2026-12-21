@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.5)
 set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules" ${CMAKE_MODULE_PATH})
 project(ffa_planner)
 
+# Default to an optimized build: without optimization the trajectory
+# optimizer is far too slow to fly with. A build type given on the command
+# line is kept.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # Default to C++17
 if(NOT CMAKE_CXX_STANDARD)
   set(CMAKE_CXX_STANDARD 17)
@@ -107,6 +114,15 @@ ament_target_dependencies(ffa_planner_node ${FFA_ROS_DEPS} pid_path_tracker)
 install(TARGETS
   ffa_planner_node
   DESTINATION lib/${PROJECT_NAME}
+)
+
+# The node loads this library at start; without it an install that is not
+# a symlink install has a node that cannot start.
+install(TARGETS
+  traj_optimizer_lib
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
 )
 
 install(DIRECTORY
