@@ -4,6 +4,7 @@
 #include "../include/ffa_planner_node.hpp"
 #include "../include/certified_diag.hpp"
 #include "../include/guidance_hit.hpp"
+#include "../include/inflation_escape.hpp"
 #include "../include/path_shorten.hpp"
 #include <vdb_edt/ray_trace_util.h>
 #include "../include/vis_tools.hpp"
@@ -487,6 +488,7 @@ void FFAPlannerNode::setup_parameters()
     param_set("global_astar_max_search_time", 0.0, global_astar_max_search_time_);
     param_set("global_astar_lambda_heu", 1.0, global_astar_lambda_heu_);
     param_set("clearance_soft_cost_multiplier", 1.0, clearance_soft_cost_multiplier_);
+    param_set("inflation_escape_max_steps", 3, inflation_escape_max_steps_);
 
     param_set("body_sensor_x", 0.1, fov_cfg_.body_x);
     param_set("body_sensor_y", 0.0, fov_cfg_.body_y);
@@ -644,6 +646,7 @@ void FFAPlannerNode::resetLocalPlanState()
     startup_escape_completed_ = false;
     startup_escape_traj_active_ = false;
     startup_escape_endpoint_ = openvdb::Vec3d(0, 0, 0);
+    inflation_escape_active_ = false;
     // NOTE: we intentionally do NOT invalidate last_published_traj_ on new
     // goals. The robot is still physically tracking the old trajectory for
     // ~0.1-0.3s after replan is requested, so the cached lookahead point
@@ -1800,6 +1803,26 @@ void FFAPlannerNode::localTimerCallback()
                         startup_escape_endpoint_.z());
         }
 
+        // An escape from occupied inflation is being flown (tryInflationEscape):
+        // nothing is planned until the robot has arrived.
+        if (inflation_escape_active_)
+        {
+            const LookaheadState &la = plan_start_lookahead_;
+            const Eigen::Vector3d escape_goal(inflation_escape_endpoint_.x(),
+                                              inflation_escape_endpoint_.y(),
+                                              inflation_escape_endpoint_.z());
+            const bool arrived = !(la.valid && !la.at_end) && (robot_pos - escape_goal).norm() <= voxel_size_;
+            if (!arrived && node_handle_->now() < inflation_escape_deadline_)
+            {
+                break;
+            }
+            inflation_escape_active_ = false;
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[InflationEscape] %s [%.2f, %.2f, %.2f] (robot %.2f m from it): planning resumes",
+                        arrived ? "Arrived at" : "Not at rest in time at",
+                        escape_goal.x(), escape_goal.y(), escape_goal.z(), (robot_pos - escape_goal).norm());
+        }
+
         std::vector<openvdb::Vec3d> startup_escape_prefix;
         Eigen::Vector3d effective_plan_start_pos = plan_start_pos;
         if (!startup_escape_completed_)
@@ -2049,6 +2072,16 @@ void FFAPlannerNode::localTimerCallback()
             const auto grid_tf = map_manager_->get_grid_transform();
             const openvdb::Vec3d virtual_start_world =
                 grid_tf->indexToWorld(virtual_start_ijk);
+
+            // Blocked by the very voxel the plan starts from, and no certified
+            // voxel to restart this node's guidance from: a replan from here
+            // would end here again. The robot leaves the inflation first; the
+            // node and its guidance are dealt with afterwards, by this same
+            // branch, from a voxel a search can start from.
+            if (!have_virtual_start && tryInflationEscape(hit, plan_start_pos, plan_start_yaw))
+            {
+                break;
+            }
 
             if (leaf->type == SubgoalType::ROOT_GOAL)
             {
@@ -4906,6 +4939,137 @@ bool FFAPlannerNode::buildCertifiedAccessPath(const openvdb::Vec3d &start_world,
     {
         short_path_out = raw_path_out;
     }
+    return true;
+}
+
+// The guidance of the current node is blocked by the voxel the plan starts
+// from, and the caller found no certified voxel to restart it from: a voxel
+// near the resting robot turned occupied after the robot was sent here, so
+// its own voxel now lies in occupied inflation. This is outside
+// what the planner guarantees (a voxel known to be free is assumed to stay
+// free). The robot leaves along the chain of inflation_escape.hpp. True: the
+// escape was published; planning waits until the robot has flown it.
+bool FFAPlannerNode::tryInflationEscape(const SafeEdgeHitResult &hit,
+                                        const Eigen::Vector3d &plan_start_pos,
+                                        double plan_start_yaw)
+{
+    if (inflation_escape_max_steps_ <= 0)
+    {
+        return false;
+    }
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const openvdb::Coord start = openvdb::Coord::round(
+        tf->worldToIndex(openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z())));
+    if (!(hit.hit_ijk == start))
+    {
+        return false;
+    }
+    // Only from rest. A robot still flying comes to rest first; the next
+    // cycle finds the same block.
+    const LookaheadState &la = plan_start_lookahead_;
+    constexpr double kRestSpeed = 0.05;  // m/s
+    if (la.valid && !la.at_end && la.vel.norm() > kRestSpeed)
+    {
+        return false;
+    }
+
+    inflation_escape::Result escape;
+    double start_box_distance = 0.0;
+    {
+        std::shared_lock<std::shared_mutex> map_lk(map_manager_->get_map_mutex());
+        openvdb::FloatGrid::ConstAccessor occ_acc = map_manager_->get_logocc_accessor();
+        openvdb::Int32Grid::ConstAccessor inf_acc = map_manager_->get_inflated_accessor();
+        const std::vector<openvdb::Coord> &kernel = map_manager_->get_inflation_kernel();
+        int half_xy = 1, half_z = 1;
+        for (const openvdb::Coord &k : kernel)
+        {
+            half_xy = std::max({half_xy, std::abs(k.x()), std::abs(k.y())});
+            half_z = std::max(half_z, std::abs(k.z()));
+        }
+        const auto occupied = [&](const openvdb::Coord &c)
+        {
+            float logodds = 0.0f;
+            return map_manager_->query_log_odds_at_index(c, logodds, occ_acc) && logodds > 0.0f;
+        };
+        const auto known_free = [&](const openvdb::Coord &c)
+        {
+            float logodds = 0.0f;
+            return map_manager_->query_log_odds_at_index(c, logodds, occ_acc) && logodds <= 0.0f;
+        };
+        const auto inflation_of = [&](const openvdb::Coord &c)
+        {
+            int val = 0;
+            return map_manager_->query_is_inflated_at_index(c, val, inf_acc) ? val : 0;
+        };
+        const auto inflated = [&](const openvdb::Coord &c)
+        {
+            return inflation_of(c) > 0;
+        };
+        const auto occ_inflated = [&](const openvdb::Coord &c)
+        {
+            return (inflation_of(c) % VDBMap::FRONTIER_INFLATION_DELTA) > 0;
+        };
+        // Distance to the nearest occupied voxel in safety boxes; only
+        // occupied voxels within the box are looked at.
+        const auto box_distance = [&](const openvdb::Coord &c)
+        {
+            double best = std::numeric_limits<double>::infinity();
+            for (const openvdb::Coord &k : kernel)
+            {
+                if (occupied(c + k))
+                {
+                    best = std::min(best, std::max({std::abs(k.x()) / static_cast<double>(half_xy),
+                                                    std::abs(k.y()) / static_cast<double>(half_xy),
+                                                    std::abs(k.z()) / static_cast<double>(half_z)}));
+                }
+            }
+            return best;
+        };
+        start_box_distance = box_distance(start);
+        escape = inflation_escape::plan(start, inflation_escape_max_steps_, box_distance, known_free, inflated,
+                                        occ_inflated);
+    }
+
+    if (!escape.found)
+    {
+        RCLCPP_ERROR_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 2000,
+                              "[InflationEscape] The robot rests at [%.2f, %.2f, %.2f] inside occupied inflation "
+                              "(nearest occupied voxel at %.2f safety boxes) and no voxel outside the inflation is "
+                              "within %d voxels through known-free voxels without approaching an occupied voxel; "
+                              "planning goes on from here",
+                              plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(), start_box_distance,
+                              inflation_escape_max_steps_);
+        return false;
+    }
+
+    std::vector<openvdb::Vec3d> path;
+    path.reserve(escape.chain.size() + 1);
+    path.emplace_back(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z());
+    for (const openvdb::Coord &c : escape.chain)
+    {
+        path.push_back(tf->indexToWorld(c));
+    }
+    // Not optimized and not checked against the certified set: the path
+    // starts inside inflation by definition.
+    if (!interpolateAndPublishTrajectory(path, plan_start_yaw, plan_start_yaw, false, false).published)
+    {
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[InflationEscape] The escape from [%.2f, %.2f, %.2f] could not be published; planning goes "
+                    "on from here",
+                    plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z());
+        return false;
+    }
+    inflation_escape_active_ = true;
+    inflation_escape_endpoint_ = path.back();
+    inflation_escape_deadline_ = node_handle_->now() + rclcpp::Duration::from_seconds(5.0);
+    RCLCPP_WARN(node_handle_->get_logger(),
+                "[InflationEscape] The robot rests at [%.2f, %.2f, %.2f] inside occupied inflation (nearest occupied "
+                "voxel at %.2f safety boxes) and its own voxel blocks the guidance: leaving for [%.2f, %.2f, %.2f], "
+                "%zu voxel step(s), %.2f m, %s",
+                plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(), start_box_distance,
+                path.back().x(), path.back().y(), path.back().z(), escape.chain.size(),
+                escape.length * voxel_size_,
+                escape.target_has_standoff ? "one voxel off the inflation" : "at the edge of the inflation");
     return true;
 }
 

@@ -1058,6 +1058,11 @@ private:
                                   double plan_start_yaw,
                                   std::vector<openvdb::Vec3d> &prefix_out,
                                   Eigen::Vector3d &virtual_start_out);
+    // Leaves occupied inflation when the voxel the plan starts from blocks
+    // the guidance (see the definition). True: an escape was published.
+    bool tryInflationEscape(const SafeEdgeHitResult &hit,
+                            const Eigen::Vector3d &plan_start_pos,
+                            double plan_start_yaw);
     bool buildOptimisticGuidancePath(const openvdb::Vec3d &start_world,
                                      const openvdb::Vec3d &goal_world,
                                      std::vector<openvdb::Vec3d> &raw_path_out,
@@ -1210,4 +1215,10 @@ private:
     bool startup_escape_completed_ = false;
     bool startup_escape_traj_active_ = false;
     openvdb::Vec3d startup_escape_endpoint_{0, 0, 0};
+    // Escape from occupied inflation (tryInflationEscape). max_steps: how far
+    // from its voxel the robot may be sent, in voxels per axis; 0 = off.
+    int inflation_escape_max_steps_ = 3;
+    bool inflation_escape_active_ = false;
+    openvdb::Vec3d inflation_escape_endpoint_{0, 0, 0};
+    rclcpp::Time inflation_escape_deadline_;
 };

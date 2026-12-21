@@ -163,6 +163,11 @@
     # voxel that has an occupied-inflated 26-neighbour costs this many times
     # more. Feasibility is unchanged; guidance searches do not use it. 1.0 = off.
     clearance_soft_cost_multiplier: 2.0
+    # Escape from occupied inflation: when the voxel the robot rests in turns
+    # occupied-inflated and blocks the guidance, the robot moves to a voxel
+    # outside the inflation at most this many voxels away per axis, without
+    # approaching an occupied voxel. 0 = off.
+    inflation_escape_max_steps: 3
 
     # Trajectory optimizer (GCOPTER-style backend on top of searched path)
     traj_opt.corridor_progress: 1.0
