@@ -967,6 +967,9 @@ private:
     // only). Nothing is rejected: Q_rej holds viewpoints that cannot be
     // reached, and this one was reached. False when `leaf` is not such a
     // child; when true, `leaf` no longer exists.
+    // takeUpAssignmentAtGoal: the robot is at the viewpoint of `leaf`; from
+    // here the node works on the hit and the unknown it was created for.
+    void takeUpAssignmentAtGoal(SubgoalNode &leaf);
     bool childAtViewpointOnAssignment(const SubgoalNode &leaf) const;
     bool returnChildAtViewpointToParent(SubgoalNode &leaf, const char *why);
     openvdb::Coord chooseTargetCentricSearchStart(const openvdb::Vec3d &target_hit,
@@ -988,9 +991,6 @@ private:
                              std::string *failure_reason_out = nullptr);
     bool selectLowestCostGoalFromSet(const std::vector<SearchGoalCandidate> &goal_set,
                                      openvdb::Coord &selected_goal_ijk) const;
-    // takeUpAssignmentAtGoal: the robot is at the viewpoint of `leaf`; from
-    // here the node works on the hit and the unknown it was created for.
-    void takeUpAssignmentAtGoal(SubgoalNode &leaf);
     HitpointKey canonicalizeHitpoint(const openvdb::Vec3d &hit_pt) const;
     // Rejections are recorded under the hitpoint the context was trying to
     // clear and filter the candidates of that hitpoint only (until the
