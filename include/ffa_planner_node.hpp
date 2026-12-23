@@ -1078,6 +1078,10 @@ private:
     bool tryInflationEscape(const SafeEdgeHitResult &hit,
                             const Eigen::Vector3d &plan_start_pos,
                             double plan_start_yaw);
+    // The same when the robot rests in a voxel of occupied inflation none of
+    // whose neighbours is certified, wherever the guidance runs.
+    bool tryInflationEscapeWhenEnclosed(const Eigen::Vector3d &plan_start_pos, double plan_start_yaw);
+    bool publishInflationEscape(const Eigen::Vector3d &plan_start_pos, double plan_start_yaw, const char *why);
     bool buildOptimisticGuidancePath(const openvdb::Vec3d &start_world,
                                      const openvdb::Vec3d &goal_world,
                                      std::vector<openvdb::Vec3d> &raw_path_out,

@@ -1846,6 +1846,18 @@ void FFAPlannerNode::localTimerCallback()
             }
         }
 
+        // At rest in a voxel no certified search can leave: the robot leaves
+        // the inflation first. Whatever this node was doing from here (a
+        // viewpoint it stands on, an observation) is dropped with it; the
+        // node plans afresh from where the escape ends.
+        if (startup_escape_completed_ && tryInflationEscapeWhenEnclosed(plan_start_pos, plan_start_yaw))
+        {
+            clearSecondaryFovPlanVis((leaf->type == SubgoalType::ROOT_GOAL) ? VisLayer::ROOT : VisLayer::SUBGOAL);
+            clearNodeExecutionState(*leaf);
+            occlusion_analyzer_.reset();
+            break;
+        }
+
         // A child whose goal the robot already stands on has arrived, whatever
         // its guidance looks like (its own child was sent to the same
         // viewpoint and has just returned, say): it takes up its assignment
@@ -4964,8 +4976,58 @@ bool FFAPlannerNode::tryInflationEscape(const SafeEdgeHitResult &hit,
     {
         return false;
     }
+    return publishInflationEscape(plan_start_pos, plan_start_yaw, "its own voxel blocks the guidance");
+}
+
+// The robot rests in a voxel of occupied inflation that no certified search
+// can leave: none of its 26 neighbours is certified, so every search from the
+// plan start ends before its first step (a viewpoint is found, but no path to
+// it; a connect search runs out or is cut by its time limit). The guidance
+// need not pass through that voxel, so tryInflationEscape does not see this:
+// a robot at a viewpoint beside its guidance, say. Same cause (a voxel nearby
+// turned occupied after the robot was sent here), same way out.
+bool FFAPlannerNode::tryInflationEscapeWhenEnclosed(const Eigen::Vector3d &plan_start_pos, double plan_start_yaw)
+{
+    if (inflation_escape_max_steps_ <= 0)
+    {
+        return false;
+    }
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const openvdb::Coord start = openvdb::Coord::round(
+        tf->worldToIndex(openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z())));
+    int start_val = 0;
+    if (!map_manager_->query_is_inflated_at_index(start, start_val) ||
+        (start_val % VDBMap::FRONTIER_INFLATION_DELTA) <= 0)
+    {
+        return false;  // not in occupied inflation
+    }
+    for (int dx = -1; dx <= 1; ++dx)
+    {
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            for (int dz = -1; dz <= 1; ++dz)
+            {
+                if ((dx != 0 || dy != 0 || dz != 0) && isStrictFreeVoxel(start.offsetBy(dx, dy, dz)))
+                {
+                    return false;  // a search can step out of the voxel
+                }
+            }
+        }
+    }
+    return publishInflationEscape(plan_start_pos, plan_start_yaw, "no certified search can leave its voxel");
+}
+
+// The escape itself, for the callers above, which have established that the
+// robot is held by its own voxel. True: published; planning waits until the
+// robot has flown it.
+bool FFAPlannerNode::publishInflationEscape(const Eigen::Vector3d &plan_start_pos, double plan_start_yaw,
+                                            const char *why)
+{
+    const openvdb::math::Transform::ConstPtr tf = map_manager_->get_grid_transform();
+    const openvdb::Coord start = openvdb::Coord::round(
+        tf->worldToIndex(openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z())));
     // Only from rest. A robot still flying comes to rest first; the next
-    // cycle finds the same block.
+    // cycle finds the same situation.
     const LookaheadState &la = plan_start_lookahead_;
     constexpr double kRestSpeed = 0.05;  // m/s
     if (la.valid && !la.at_end && la.vel.norm() > kRestSpeed)
@@ -5064,9 +5126,9 @@ bool FFAPlannerNode::tryInflationEscape(const SafeEdgeHitResult &hit,
     inflation_escape_deadline_ = node_handle_->now() + rclcpp::Duration::from_seconds(5.0);
     RCLCPP_WARN(node_handle_->get_logger(),
                 "[InflationEscape] The robot rests at [%.2f, %.2f, %.2f] inside occupied inflation (nearest occupied "
-                "voxel at %.2f safety boxes) and its own voxel blocks the guidance: leaving for [%.2f, %.2f, %.2f], "
+                "voxel at %.2f safety boxes) and %s: leaving for [%.2f, %.2f, %.2f], "
                 "%zu voxel step(s), %.2f m, %s",
-                plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(), start_box_distance,
+                plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z(), start_box_distance, why,
                 path.back().x(), path.back().y(), path.back().z(), escape.chain.size(),
                 escape.length * voxel_size_,
                 escape.target_has_standoff ? "one voxel off the inflation" : "at the edge of the inflation");
