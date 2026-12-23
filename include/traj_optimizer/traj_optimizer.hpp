@@ -119,6 +119,12 @@ struct InheritedCorridor
     Eigen::VectorXd tau_bounds;
     // What was inherited, for logs (e.g. the braking parameters).
     std::string note;
+    // Uncertified voxels left inside the polytopes on purpose: voxels that
+    // turned uncertified after the plan was published and that could not be
+    // cut away from its curve. A braking segment is kept with them, since
+    // the robot cannot stop before its end either way; they do not count
+    // against the polytopes or against a trajectory through this segment.
+    std::vector<openvdb::Coord> tolerated;
 };
 
 // How an inherited corridor head was joined to the new corridor, for the
@@ -192,6 +198,11 @@ struct OptimizedPlan
     std::vector<Eigen::MatrixX4d> corridor;
     std::vector<int> piece_poly;
     std::vector<int> cell_types;  // per corridor polytope (CorridorCellType)
+    // From an inherited corridor head: the time the plan spends in the
+    // committed polytopes, and the voxels tolerated there
+    // (InheritedCorridor::tolerated). Zero / empty without such a head.
+    double committed_duration = 0.0;
+    std::vector<openvdb::Coord> tolerated;
 
     void clear()
     {
@@ -203,6 +214,8 @@ struct OptimizedPlan
         corridor.clear();
         piece_poly.clear();
         cell_types.clear();
+        committed_duration = 0.0;
+        tolerated.clear();
     }
 
     double getTotalDuration() const
@@ -378,7 +391,8 @@ public:
     // Whether an inherited corridor head (committed segment) is still valid:
     // the start and end lie in its first and last polytopes, and no polytope
     // holds an uncertified voxel (a voxel flipped to occupied, outside
-    // SCOPE's assumptions). Sets reason when not.
+    // SCOPE's assumptions) other than its `tolerated` ones. Sets reason when
+    // not.
     // With `offenders`, per polytope, the centre of every uncertified cube
     // that reaches into it (the scan then does not stop at the first).
     bool checkInheritedCorridor(const InheritedCorridor &inherited, std::string &reason,
@@ -388,8 +402,17 @@ public:
     // committed curve it holds (`curve[i]`, points on that curve), with those
     // cubes as obstacles. False when a cube cannot be separated from the
     // curve; the polytopes done before that stay cut.
+    // With `best_effort` a polytope that cannot be cut against all of its
+    // cubes is cut against those the curve stays out of, or else left as it
+    // is, and the call goes on to the next polytope (always true; `reason`
+    // then lists what was left).
     bool cutInheritedCorridor(InheritedCorridor &inherited, const std::vector<std::vector<Eigen::Vector3d>> &cubes,
-                              const std::vector<Eigen::Matrix3Xd> &curve, std::string &reason) const;
+                              const std::vector<Eigen::Matrix3Xd> &curve, std::string &reason,
+                              bool best_effort = false) const;
+
+    // Whether a trajectory that fails the certified check on the current map
+    // is withheld from publishing (traj_opt.strict_traj).
+    bool rejectsUncertified() const { return strict_traj_; }
 
     // Growth (metres per face) of the obstacle cubes the corridor builder
     // separates the path from. The path shortener's line of sight must use
@@ -501,7 +524,7 @@ private:
     std::shared_ptr<VDBMap> map_manager_;
     bool initialized_ = false;
     bool snapshot_enable_ = false;
-    bool strict_traj_ = false;
+    bool strict_traj_ = true;
     std::string snapshot_dir_ = "robot/ros_ws/src/autonomy/4_global/b_planners/ffa_planner/log_debug";
 
     double corridor_progress_ = 1.0;

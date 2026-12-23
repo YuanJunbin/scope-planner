@@ -173,7 +173,11 @@
     traj_opt.corridor_progress: 1.0
     traj_opt.corridor_range: 1.0
     traj_opt.box_obstacle_tolerance: -1.0e-3   # FIRI obstacle cubes grown by 1 mm (negative = grow)
-    traj_opt.strict_traj: false
+    # An optimized trajectory that enters an uncertified voxel of the current
+    # map is not published: it is optimized once more if the searched path
+    # still holds, and the next cycle searches again if it does not.
+    # false = such a trajectory is published and only reported.
+    traj_opt.strict_traj: true
     traj_opt.snapshot.enable: false
     traj_opt.snapshot.dir: "/tmp/ffa_planner/snapshots"
 

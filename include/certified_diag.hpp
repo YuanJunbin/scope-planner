@@ -174,14 +174,20 @@ struct CertCheck
     int poly_index = -1;  // polytope nearest to the point at t_first
     int poly_type = -1;   // its cell type, if known
     int center_only_voxels = 0;      // uncertified voxels that were centre-only obstacles
+    int tolerated_voxels = 0;        // uncertified voxels not judged (see checkCertified)
 };
 
 // Walks the trajectory with an exact voxel traversal between samples dt
 // apart, so every voxel the swept centre line touches is checked.
+// `tolerated` voxels entered no later than `tolerated_until` are not judged:
+// the head of a trajectory that continues a published one, through voxels
+// that turned uncertified after that one was published.
 template <typename Traj>
 inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double duration,
                                 const CorridorSnapshot *snap, double dt = 0.01,
-                                double touch_tolerance = 1.1e-3)
+                                double touch_tolerance = 1.1e-3,
+                                const std::vector<openvdb::Coord> *tolerated = nullptr,
+                                double tolerated_until = 0.0)
 {
     CertCheck r;
     const auto tf = map.get_grid_transform();
@@ -193,8 +199,13 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
     bool seen_certified = false;
     bool have_last = false;
     openvdb::Coord last{0, 0, 0};
+    double t_last_visit = 0.0;
     auto visit_voxel = [&](const openvdb::Coord &c, double t)
     {
+        // `t` is when the walk leaves c, so c was entered when the voxel
+        // before it was left.
+        const double t_enter = t_last_visit;
+        t_last_visit = t;
         if (have_last && c == last)
         {
             return;
@@ -205,6 +216,12 @@ inline CertCheck checkCertified(const VDBMap &map, const Traj &traj, double dura
         if (v <= 0)
         {
             seen_certified = true;
+            return;
+        }
+        if (tolerated != nullptr && t_enter <= tolerated_until &&
+            std::find(tolerated->begin(), tolerated->end(), c) != tolerated->end())
+        {
+            ++r.tolerated_voxels;
             return;
         }
         if (!seen_certified)

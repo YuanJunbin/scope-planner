@@ -659,18 +659,6 @@ struct TrajectoryDiag
     std::vector<PieceSpeedDiag> slow_pieces;
 };
 
-struct InflatedCollisionDiag
-{
-    bool collision = false;
-    int piece_index = -1;
-    int sample_index = -1;
-    int inflate_value = 0;
-    double global_time = 0.0;
-    double local_time = 0.0;
-    Eigen::Vector3d position = Eigen::Vector3d::Zero();
-    int samples_checked = 0;
-};
-
 double normalizedHpolyViolation(const Eigen::MatrixX4d &hpoly,
                                 const Eigen::Vector3d &pos)
 {
@@ -855,54 +843,6 @@ TrajectoryDiag evaluateTrajectory(
     return diag;
 }
 
-InflatedCollisionDiag checkTrajectoryInflatedCollision(
-    const traj_optimizer::OptimizedPlan::PositionTrajectory &traj,
-    const std::shared_ptr<VDBMap> &map_manager,
-    double dense_dt = 0.05)
-{
-    InflatedCollisionDiag diag;
-    if (!map_manager || traj.getPieceNum() <= 0)
-    {
-        return diag;
-    }
-
-    dense_dt = std::max(dense_dt, 1.0e-3);
-    double global_time = 0.0;
-    for (int i = 0; i < traj.getPieceNum(); ++i)
-    {
-        const auto &piece = traj[i];
-        const double duration = piece.getDuration();
-        const int steps = std::max(1, static_cast<int>(std::ceil(duration / dense_dt)));
-        for (int j = 0; j <= steps; ++j)
-        {
-            if (i > 0 && j == 0)
-            {
-                continue;
-            }
-
-            const double local_time =
-                duration * static_cast<double>(j) / static_cast<double>(steps);
-            const Eigen::Vector3d pos = piece.getPos(local_time);
-            int inflate_value = 0;
-            ++diag.samples_checked;
-            if (map_manager->query_is_inflated_at_world(pos, inflate_value) && inflate_value > 0)
-            {
-                diag.collision = true;
-                diag.piece_index = i;
-                diag.sample_index = j;
-                diag.inflate_value = inflate_value;
-                diag.global_time = global_time + local_time;
-                diag.local_time = local_time;
-                diag.position = pos;
-                return diag;
-            }
-        }
-        global_time += duration;
-    }
-
-    return diag;
-}
-
 std::string slowPiecesToStr(const std::vector<PieceSpeedDiag> &pieces)
 {
     std::ostringstream oss;
@@ -1047,76 +987,6 @@ bool writeTrajOptSnapshot(const rclcpp::Logger &logger,
                     e.what());
         return false;
     }
-}
-
-void logInflatedCollisionAndSnapshot(
-    const rclcpp::Logger &logger,
-    const std::string &snapshot_dir,
-    bool snapshot_enable,
-    const char *tag,
-    const std::string &timing,
-    const InflatedCollisionDiag &collision,
-    const std::vector<Eigen::Vector3d> &path,
-    const std::vector<Eigen::Vector3d> &inflated_points,
-    const PolyhedraH &corridor,
-    const traj_optimizer::BoundaryState &start_state,
-    const traj_optimizer::BoundaryState &goal_state,
-    double start_yaw,
-    double goal_yaw,
-    const gcopter::DebugSnapshot &debug_snapshot,
-    const OptimizerLogConfig &log_config,
-    double opt_cost,
-    const traj_optimizer::OptimizedPlan::PositionTrajectory &traj,
-    const std::shared_ptr<VDBMap> &map_manager,
-    bool reject_trajectory,
-    const std::vector<Eigen::Vector3d> *inflated_voxel_centers = nullptr,
-    const std::vector<Eigen::Vector3d> *center_only_voxels = nullptr)
-{
-    std::ostringstream collision_timing;
-    collision_timing << timing
-                     << " collision_piece=" << collision.piece_index
-                     << " sample=" << collision.sample_index
-                     << " t=" << std::fixed << std::setprecision(3) << collision.global_time
-                     << " pos=" << vecToStr(collision.position)
-                     << " inflate=" << collision.inflate_value
-                     << " checked=" << collision.samples_checked;
-
-    if (snapshot_enable)
-    {
-        writeTrajOptSnapshot(logger,
-                             snapshot_dir,
-                             tag,
-                             "inflated_collision",
-                             collision_timing.str().c_str(),
-                             path,
-                             inflated_points,
-                             corridor,
-                             start_state,
-                             goal_state,
-                             start_yaw,
-                             goal_yaw,
-                             debug_snapshot,
-                             log_config,
-                             opt_cost,
-                             &traj,
-                             map_manager,
-                             inflated_voxel_centers,
-                             center_only_voxels);
-    }
-
-    RCLCPP_WARN(logger,
-                "%s sampled optimized trajectory hit inflated map; %s | "
-                "piece=%d sample=%d t=%.3f local_t=%.3f pos=%s inflate=%d checked=%d | %s",
-                tag,
-                reject_trajectory ? "rejecting optimized trajectory" : "keeping optimized trajectory",
-                collision.piece_index,
-                collision.sample_index,
-                collision.global_time,
-                collision.local_time,
-                vecToStr(collision.position).c_str(),
-                collision.inflate_value,
-                collision.samples_checked,
-                timing.c_str());
 }
 
 void logOptimizerDiagnostics(const rclcpp::Logger &logger,
@@ -1317,6 +1187,25 @@ bool TrajOptimizer::initialize(const rclcpp::Node::SharedPtr &node_handle,
     initialized_ = loadParameters();
     return initialized_;
 }
+
+namespace
+{
+// The committed polytopes come first in the corridor: the plan's pieces in
+// them are its committed head.
+void setCommittedHead(traj_optimizer::OptimizedPlan &plan, const traj_optimizer::InheritedCorridor &inherited)
+{
+    const int n_head = static_cast<int>(inherited.polytopes.size());
+    plan.committed_duration = 0.0;
+    for (size_t i = 0; i < plan.piece_poly.size() && i < plan.piece_durations.size(); ++i)
+    {
+        if (plan.piece_poly[i] < n_head)
+        {
+            plan.committed_duration += plan.piece_durations[i];
+        }
+    }
+    plan.tolerated = inherited.tolerated;
+}
+}  // namespace
 
 bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                                  const BoundaryState &start_state,
@@ -1751,36 +1640,9 @@ bool TrajOptimizer::optimizePath(const std::vector<openvdb::Vec3d> &path_world,
                             opt_cost,
                             &traj);
 
-    const InflatedCollisionDiag collision =
-        checkTrajectoryInflatedCollision(traj, map_manager_);
-    if (collision.collision)
+    if (inherited != nullptr)
     {
-        logInflatedCollisionAndSnapshot(node_handle_->get_logger(),
-                                        snapshot_dir_,
-                                        snapshot_enable_,
-                                        "[TrajOpt]",
-                                        timing.str(),
-                                        collision,
-                                        path_eigen,
-                                        inflated_points,
-                                        corridor,
-                                        start,
-                                        goal_state,
-                                        start_yaw,
-                                        goal_yaw,
-                                        debug_snapshot,
-                                        log_config,
-                                        opt_cost,
-                                        traj,
-                                        map_manager_,
-                                        strict_traj_,
-                                        &inflated_voxel_centers,
-                                        &center_only_voxels);
-        if (strict_traj_)
-        {
-            plan_out.clear();
-            return false;
-        }
+        setCommittedHead(plan_out, *inherited);
     }
 
     return true;
@@ -1822,7 +1684,7 @@ bool TrajOptimizer::loadParameters()
     param_set("traj_opt.dump_all", false, dump_all_);
     param_set("traj_opt.position_margin", 3.0e-3, position_margin_);
     param_set("traj_opt.bad_limit_ratio", 1.1, bad_limit_ratio_);
-    param_set("traj_opt.strict_traj", false, strict_traj_);
+    param_set("traj_opt.strict_traj", true, strict_traj_);
     param_set("traj_opt.snapshot.enable", false, snapshot_enable_);
     param_set("traj_opt.snapshot.dir",
               std::string("robot/ros_ws/src/autonomy/4_global/b_planners/ffa_planner/log_debug"),
@@ -2422,37 +2284,6 @@ bool TrajOptimizer::optimizeCorridorSequence(const std::vector<Eigen::Vector3d> 
                             opt_cost,
                             &traj);
 
-    const InflatedCollisionDiag collision =
-        checkTrajectoryInflatedCollision(traj, map_manager_);
-    if (collision.collision)
-    {
-        logInflatedCollisionAndSnapshot(node_handle_->get_logger(),
-                                        snapshot_dir_,
-                                        snapshot_enable_,
-                                        "[TrajOpt][Seq]",
-                                        timing.str(),
-                                        collision,
-                                        full_path_world,
-                                        inflated_points,
-                                        corridor,
-                                        start_state,
-                                        goal_state,
-                                        start_yaw,
-                                        goal_yaw,
-                                        debug_snapshot,
-                                        log_config,
-                                        opt_cost,
-                                        traj,
-                                        map_manager_,
-                                        strict_traj_,
-                                        inflated_voxel_centers,
-                                        center_only_voxels);
-        if (strict_traj_)
-        {
-            plan_out.clear();
-            return false;
-        }
-    }
     return true;
 }
 
@@ -2794,21 +2625,29 @@ bool TrajOptimizer::optimizeThroughVisibilityCell(const std::vector<openvdb::Vec
             static_cast<int>(in_cells.size() + (has_entry_connector ? 1 : 0));
     }
 
-    return optimizeCorridorSequence(full_path,
-                                    local_bbox,
-                                    inflated_points,
-                                    corridor_seq,
-                                    start,
-                                    goal_state,
-                                    start_yaw,
-                                    goal_yaw,
-                                    resolved_hint,
-                                    plan_out,
-                                    debug_out,
-                                    &inflated_voxel_centers,
-                                    &center_only_voxels,
-                                    use_initial_head ? &initial_head : nullptr,
-                                    inherited != nullptr ? &join_diag : nullptr);
+    if (!optimizeCorridorSequence(full_path,
+                                  local_bbox,
+                                  inflated_points,
+                                  corridor_seq,
+                                  start,
+                                  goal_state,
+                                  start_yaw,
+                                  goal_yaw,
+                                  resolved_hint,
+                                  plan_out,
+                                  debug_out,
+                                  &inflated_voxel_centers,
+                                  &center_only_voxels,
+                                  use_initial_head ? &initial_head : nullptr,
+                                  inherited != nullptr ? &join_diag : nullptr))
+    {
+        return false;
+    }
+    if (inherited != nullptr)
+    {
+        setCommittedHead(plan_out, *inherited);
+    }
+    return true;
 }
 
 // Braking time warp sigma(t) = t0 + T * brakeWarp(t / T): sigma' = 1 - S(u)
@@ -3115,7 +2954,9 @@ bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, s
                 for (int z = c0.z(); z <= c1.z(); ++z)
                 {
                     const openvdb::Coord c(x, y, z);
-                    if (acc.getValue(c) <= 0)
+                    if (acc.getValue(c) <= 0 ||
+                        std::find(inherited.tolerated.begin(), inherited.tolerated.end(), c) !=
+                            inherited.tolerated.end())
                     {
                         continue;
                     }
@@ -3197,21 +3038,21 @@ bool TrajOptimizer::checkInheritedCorridor(const InheritedCorridor &inherited, s
 
 bool TrajOptimizer::cutInheritedCorridor(InheritedCorridor &inherited,
                                          const std::vector<std::vector<Eigen::Vector3d>> &cubes,
-                                         const std::vector<Eigen::Matrix3Xd> &curve, std::string &reason) const
+                                         const std::vector<Eigen::Matrix3Xd> &curve, std::string &reason,
+                                         bool best_effort) const
 {
     const size_t n = inherited.polytopes.size();
     if (cubes.size() != n || curve.size() != n)
     {
         reason = "no committed curve for the polytopes";
-        return false;
+        return best_effort;
     }
     const double half = 0.5 * map_manager_->get_grid_transform()->voxelSize()[0] - box_obstacle_tolerance_;
-    for (size_t i = 0; i < n; ++i)
+    // Polytope i rebuilt inside itself around its part of the curve, with
+    // `obstacles` (cube centres) kept out.
+    const auto cut_one = [&](size_t i, const std::vector<Eigen::Vector3d> &obstacles, Eigen::MatrixX4d &cut,
+                             std::string &why) -> bool
     {
-        if (cubes[i].empty())
-        {
-            continue;
-        }
         Eigen::MatrixX4d bd = inherited.polytopes[i];
         bd.array().colwise() /= bd.leftCols<3>().rowwise().norm().array();
         // The curve lies in its polytope up to the containment tolerance;
@@ -3225,7 +3066,7 @@ bool TrajOptimizer::cutInheritedCorridor(InheritedCorridor &inherited,
             {
                 std::ostringstream o;
                 o << std::setprecision(3) << "the committed curve leaves polytope " << i << " by " << out << " m";
-                reason = o.str();
+                why = o.str();
                 return false;
             }
             if (out <= 0.0)
@@ -3235,7 +3076,7 @@ bool TrajOptimizer::cutInheritedCorridor(InheritedCorridor &inherited,
         }
         if (keep.empty())
         {
-            reason = "no committed curve inside polytope " + std::to_string(i);
+            why = "no committed curve inside polytope " + std::to_string(i);
             return false;
         }
         Eigen::Matrix3Xd seeds(3, static_cast<Eigen::Index>(keep.size()));
@@ -3243,26 +3084,73 @@ bool TrajOptimizer::cutInheritedCorridor(InheritedCorridor &inherited,
         {
             seeds.col(static_cast<Eigen::Index>(k)) = curve[i].col(keep[k]);
         }
-        Eigen::Matrix3Xd centers(3, static_cast<Eigen::Index>(cubes[i].size()));
-        for (size_t k = 0; k < cubes[i].size(); ++k)
+        Eigen::Matrix3Xd centers(3, static_cast<Eigen::Index>(obstacles.size()));
+        for (size_t k = 0; k < obstacles.size(); ++k)
         {
-            centers.col(static_cast<Eigen::Index>(k)) = cubes[i][k];
+            centers.col(static_cast<Eigen::Index>(k)) = obstacles[k];
         }
-        Eigen::MatrixX4d cut;
         if (!firi::firiBoxes(bd, centers, half, seeds, cut))
         {
-            reason = "a cube meets the committed curve in polytope " + std::to_string(i);
+            why = "a cube meets the committed curve in polytope " + std::to_string(i);
             return false;
         }
         const Eigen::ArrayXd norms = cut.leftCols<3>().rowwise().norm();
         if (cut.rows() == 0 || (norms <= 1.0e-12).any())
         {
-            reason = "degenerate cut of polytope " + std::to_string(i);
+            why = "degenerate cut of polytope " + std::to_string(i);
             return false;
         }
         cut.array().colwise() /= norms;
-        inherited.polytopes[i] = cut;
+        return true;
+    };
+    std::string left;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (cubes[i].empty())
+        {
+            continue;
+        }
+        Eigen::MatrixX4d cut;
+        std::string why;
+        if (cut_one(i, cubes[i], cut, why))
+        {
+            inherited.polytopes[i] = cut;
+            continue;
+        }
+        if (!best_effort)
+        {
+            reason = why;
+            return false;
+        }
+        // The cubes the curve itself runs through, or grazes within a
+        // centimetre, cannot be cut away; the others may still be.
+        constexpr double kGraze = 0.01;
+        std::vector<Eigen::Vector3d> off_curve;
+        for (const Eigen::Vector3d &c : cubes[i])
+        {
+            bool on_curve = false;
+            for (Eigen::Index k = 0; k < curve[i].cols() && !on_curve; ++k)
+            {
+                on_curve = (curve[i].col(k) - c).cwiseAbs().maxCoeff() <= half + kGraze;
+            }
+            if (!on_curve)
+            {
+                off_curve.push_back(c);
+            }
+        }
+        std::string why_rest;
+        if (!off_curve.empty() && off_curve.size() < cubes[i].size() && cut_one(i, off_curve, cut, why_rest))
+        {
+            inherited.polytopes[i] = cut;
+            why += " (cut against the " + std::to_string(off_curve.size()) + " cube(s) off the curve)";
+        }
+        else
+        {
+            why += " (left uncut)";
+        }
+        left += (left.empty() ? "" : "; ") + why;
     }
+    reason = left;
     return true;
 }
 

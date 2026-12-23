@@ -6358,11 +6358,16 @@ bool FFAPlannerNode::publishRecedingPreviewFromAnchor(
     double start_yaw,
     const char *log_prefix,
     bool inherit_corridor,
-    bool *anchor_cell_unavailable)
+    bool *anchor_cell_unavailable,
+    bool *search_stale)
 {
     if (anchor_cell_unavailable != nullptr)
     {
         *anchor_cell_unavailable = false;
+    }
+    if (search_stale != nullptr)
+    {
+        *search_stale = false;
     }
     if (!next_preview.valid || entry_path_short.empty() ||
         next_preview.exec_path.size() < 2)
@@ -6392,6 +6397,10 @@ bool FFAPlannerNode::publishRecedingPreviewFromAnchor(
         if (anchor_cell_unavailable != nullptr)
         {
             *anchor_cell_unavailable = preview_exec.anchor_cell_unavailable;
+        }
+        if (search_stale != nullptr)
+        {
+            *search_stale = preview_exec.search_stale;
         }
         clearSecondaryFovPlanVis(layer);
         return false;
@@ -6773,6 +6782,7 @@ bool FFAPlannerNode::handleRecedingPreviewAnchorReached(
     }
 
     bool anchor_cell_unavailable = false;
+    bool search_stale = false;
     const bool published =
         publishRecedingPreviewFromAnchor(leaf,
                                          layer,
@@ -6785,7 +6795,21 @@ bool FFAPlannerNode::handleRecedingPreviewAnchorReached(
                                          plan_start_yaw,
                                          "Receding",
                                          true,
-                                         &anchor_cell_unavailable);
+                                         &anchor_cell_unavailable,
+                                         &search_stale);
+    if (!published && search_stale)
+    {
+        // The map changed under the extension that was searched. The
+        // trajectory in flight is kept; the next cycle plans afresh from its
+        // braking segment, on the map as it is then.
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Preview] Extension from promoted anchor [%.2f, %.2f, %.2f] is no longer certified on the "
+                    "current map; dropping preview state so the next cycle plans from the braking segment",
+                    promoted_anchor.x(), promoted_anchor.y(), promoted_anchor.z());
+        clearSecondaryFovPlanVis(layer);
+        clearNodeExecutionState(leaf);
+        return true;
+    }
     if (!published && anchor_cell_unavailable)
     {
         RCLCPP_WARN(node_handle_->get_logger(),
@@ -7070,18 +7094,26 @@ bool FFAPlannerNode::fillCommittedSegment(traj_optimizer::InheritedCorridor &&wi
             n_cubes += c.size();
             n_polys += c.empty() ? 0 : 1;
         }
-        if (n_cubes == 0 || witness.tau_bounds.size() != static_cast<Eigen::Index>(witness.polytopes.size()) + 1)
+        // The braking segment is what the robot flies before it can stop,
+        // whatever is published now: it is kept even where the map changed
+        // on its curve, so that no plan has to start at speed without it.
+        const bool keep_anyway = std::string_view(kind) == "brake";
+        const bool have_curve =
+            witness.tau_bounds.size() == static_cast<Eigen::Index>(witness.polytopes.size()) + 1;
+        if (n_cubes == 0 || (!have_curve && !keep_anyway))
         {
             return false;  // not a map change, or nothing to cut around
         }
         // The map changed under the segment: uncertified cubes now reach into
         // its polytopes. Each such polytope is rebuilt inside itself around
         // the committed curve with those cubes as obstacles, so the segment
-        // is kept unless a cube meets the curve itself.
+        // is kept unless a cube meets the curve itself. A braking segment is
+        // then kept all the same, with the cubes that could not be cut away
+        // recorded as tolerated.
         const double half = 0.5 * voxel_size_ + traj_optimizer_->obstacleCubeGrowth();
         std::vector<Eigen::Matrix3Xd> curve(witness.polytopes.size());
         double gap = std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < curve.size(); ++i)
+        for (size_t i = 0; have_curve && i < curve.size(); ++i)
         {
             const double ta = std::clamp(witness.tau_bounds(static_cast<Eigen::Index>(i)), 0.0, total);
             const double tb = std::clamp(witness.tau_bounds(static_cast<Eigen::Index>(i) + 1), ta, total);
@@ -7112,20 +7144,46 @@ bool FFAPlannerNode::fillCommittedSegment(traj_optimizer::InheritedCorridor &&wi
           << " cube(s) in " << n_polys << " of " << witness.polytopes.size() << " polytope(s), " << gap
           << " m from the committed curve";
         std::string cut_reason;
-        if (!traj_optimizer_->cutInheritedCorridor(witness, cubes, curve, cut_reason))
+        if (!traj_optimizer_->cutInheritedCorridor(witness, cubes, curve, cut_reason, keep_anyway))
         {
             reason += o.str() + " | not cut: " + cut_reason;
             return false;
         }
         std::string recheck;
-        if (!traj_optimizer_->checkInheritedCorridor(witness, recheck))
+        std::vector<std::vector<Eigen::Vector3d>> left;
+        if (!traj_optimizer_->checkInheritedCorridor(witness, recheck, keep_anyway ? &left : nullptr))
         {
-            reason += o.str() + " | still uncertified after the cut: " + recheck;
-            return false;
+            const auto grid_tf = map_manager_->get_grid_transform();
+            for (const auto &poly_cubes : left)
+            {
+                for (const Eigen::Vector3d &c : poly_cubes)
+                {
+                    const openvdb::Coord ijk =
+                        openvdb::Coord::round(grid_tf->worldToIndex(openvdb::Vec3d(c.x(), c.y(), c.z())));
+                    if (std::find(witness.tolerated.begin(), witness.tolerated.end(), ijk) ==
+                        witness.tolerated.end())
+                    {
+                        witness.tolerated.push_back(ijk);
+                    }
+                }
+            }
+            if (witness.tolerated.empty())
+            {
+                reason += o.str() + " | still uncertified after the cut: " + recheck;
+                return false;
+            }
+            RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
+                                 "[Committed] %s segment kept through %zu voxel(s) that turned uncertified on "
+                                 "its curve after it was published (not judged again): %s%s | %s",
+                                 kind, witness.tolerated.size(), reason.c_str(), o.str().c_str(),
+                                 cut_reason.c_str());
         }
-        RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
-                             "[Committed] %s segment kept, polytope(s) cut: %s%s", kind, reason.c_str(),
-                             o.str().c_str());
+        else
+        {
+            RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 1000,
+                                 "[Committed] %s segment kept, polytope(s) cut: %s%s", kind, reason.c_str(),
+                                 o.str().c_str());
+        }
         reason.clear();
     }
     constexpr double kPrefixDt = 0.05;
@@ -7386,6 +7444,31 @@ std::vector<openvdb::Vec3d> withExactFront(const std::vector<openvdb::Vec3d> &pa
 }
 }  // namespace
 
+namespace
+{
+// Runs `attempt` (an optimization and the publishing of its curve). A result
+// the current map refused gets one second run per publish call, after
+// `recheck` has confirmed on the current map that what was searched still
+// holds; when it does not, the result comes back stale and nothing is to be
+// published from this search.
+template <typename Attempt, typename Recheck>
+auto publishWithOneRedo(Attempt &&attempt, Recheck &&recheck, bool &redo_used) -> decltype(attempt())
+{
+    auto result = attempt();
+    if (result.published || !result.rejected || redo_used)
+    {
+        return result;
+    }
+    redo_used = true;
+    if (!recheck())
+    {
+        result.stale = true;
+        return result;
+    }
+    return attempt();
+}
+}  // namespace
+
 bool FFAPlannerNode::rootGoalClearedInFlight(const SubgoalNode &leaf, const Eigen::Vector3d &plan_start_pos)
 {
     const double now_s = node_handle_->now().seconds();
@@ -7414,7 +7497,8 @@ bool FFAPlannerNode::rootGoalClearedInFlight(const SubgoalNode &leaf, const Eige
 FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
     const std::vector<openvdb::Vec3d> &waypoints,
     double start_yaw,
-    double final_yaw)
+    double final_yaw,
+    bool verify_certified)
 {
     PublishResult result;
     // FFA-search ablation: source-level gate so NO optimizer path can publish
@@ -7426,37 +7510,75 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
     }
 
     const traj_optimizer::BoundaryState goal_state = makeBoundaryState(waypoints.back());
-    traj_optimizer::OptimizedPlan plan;
     traj_optimizer::DebugInfo debug_info;
-    bool ok = false;
-    if (startsAtCommittedEnd(waypoints.front()))
+    // One optimization and the publishing of its curve: with the committed
+    // segment (the path starts at its end), or through the committed curve
+    // without its polytopes.
+    const auto attempt = [&](bool with_committed) -> PublishResult
     {
-        // The path starts at the committed end: committed segment + path.
-        const std::vector<openvdb::Vec3d> path = withExactFront(waypoints, committed_.end);
-        ok = traj_optimizer_->optimizePath(path, makeOptimizerStartBoundaryState(path.front()), goal_state,
-                                           start_yaw, final_yaw, plan, &debug_info, &committed_.witness);
-        if (!ok)
+        traj_optimizer::OptimizedPlan plan;
+        debug_info = traj_optimizer::DebugInfo{};
+        const std::vector<openvdb::Vec3d> path =
+            with_committed ? withExactFront(waypoints, committed_.end) : withCommittedPrefix(waypoints);
+        if (!traj_optimizer_->optimizePath(path, makeOptimizerStartBoundaryState(path.front()), goal_state,
+                                           start_yaw, final_yaw, plan, &debug_info,
+                                           with_committed ? &committed_.witness : nullptr))
         {
-            // Without the committed polytopes, through the committed curve.
-            RCLCPP_WARN(node_handle_->get_logger(),
-                        "[Committed] path optimization with the %s segment failed (%s); retrying through it "
-                        "without its polytopes (no feasibility guarantee)",
-                        committed_.kind.c_str(),
-                        debug_info.witness_rejected ? debug_info.witness_reason.c_str() : "optimizer");
+            PublishResult failed;
+            // The map changed under the committed segment since this cycle
+            // began: it is worth taking the segment again on the current map.
+            failed.rejected = with_committed && debug_info.witness_rejected;
+            return failed;
         }
+        publishSfcDebugVis(debug_info);
+        publishOptimizedTrajectoryVis(plan.position_traj, &debug_info);
+        return publishOptimizedPlanTrajectory(plan);
+    };
+    const bool at_committed_end = startsAtCommittedEnd(waypoints.front());
+    // What the search of this cycle rests on, on the map as it is now: the
+    // committed segment (taken again) and the searched path.
+    const auto recheck = [&]() -> bool
+    {
+        refreshCommittedSegment();
+        std::string why;
+        if (startsAtCommittedEnd(waypoints.front()) != at_committed_end)
+        {
+            why = "the committed segment it starts from is gone";
+        }
+        else if (!verify_certified || pathCertifiedNow(waypoints, why))
+        {
+            RCLCPP_INFO(node_handle_->get_logger(),
+                        "[Publish] The searched path still holds on the current map: optimizing once more");
+            return true;
+        }
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Publish] The searched path is no longer certified on the current map (%s): nothing is "
+                    "published, the next cycle searches again",
+                    why.c_str());
+        return false;
+    };
+    bool redo_used = false;
+    if (at_committed_end)
+    {
+        result = publishWithOneRedo([&]() { return attempt(true); }, recheck, redo_used);
+        if (result.published || result.stale)
+        {
+            return result;
+        }
+        // Without the committed polytopes, through the committed curve.
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Committed] path optimization with the %s segment failed (%s); retrying through it "
+                    "without its polytopes (no feasibility guarantee)",
+                    committed_.kind.c_str(),
+                    debug_info.witness_rejected ? debug_info.witness_reason.c_str()
+                                                : (result.rejected ? "refused by the certified check" : "optimizer"));
     }
     else if (!committed_missing_reason_.empty())
     {
         warnUncommittedStart("Path", std::string());
     }
-    if (!ok)
-    {
-        const std::vector<openvdb::Vec3d> path = withCommittedPrefix(waypoints);
-        debug_info = traj_optimizer::DebugInfo{};
-        ok = traj_optimizer_->optimizePath(path, makeOptimizerStartBoundaryState(path.front()), goal_state,
-                                           start_yaw, final_yaw, plan, &debug_info, nullptr);
-    }
-    if (!ok)
+    result = publishWithOneRedo([&]() { return attempt(false); }, recheck, redo_used);
+    if (!result.published)
     {
         clearOptimizedTrajectoryVis();
         if (!debug_info.corridor_hpolys.empty() || !debug_info.inflated_points.empty())
@@ -7467,12 +7589,8 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedTrajectory(
         {
             clearSfcDebugVis();
         }
-        return result;
     }
-
-    publishSfcDebugVis(debug_info);
-    publishOptimizedTrajectoryVis(plan.position_traj, &debug_info);
-    return publishOptimizedPlanTrajectory(plan);
+    return result;
 }
 
 FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedVisibilityStitchedTrajectory(
@@ -7519,6 +7637,9 @@ FFAPlannerNode::PublishResult FFAPlannerNode::tryPublishOptimizedVisibilityStitc
         publishOptimizedTrajectoryVis(stitched_plan.position_traj, &stitched_debug_info);
         return publishOptimizedPlanTrajectory(stitched_plan);
     }
+    // The map changed under the committed segment since this cycle began: it
+    // is worth taking the segment again on the current map.
+    result.rejected = inherited != nullptr && stitched_debug_info.witness_rejected;
 
     clearOptimizedTrajectoryVis();
     if (!stitched_debug_info.corridor_hpolys.empty() || !stitched_debug_info.inflated_points.empty())
@@ -7637,38 +7758,95 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
         const LookaheadState &la = plan_start_lookahead_;
         attempts.push_back({nullptr, la.valid ? openvdb::Vec3d(la.pos.x(), la.pos.y(), la.pos.z())
                                               : plan_start_world});
+        // What this cycle's plan rests on, on the map as it is now: the
+        // committed segments (taken again), the searched path and the
+        // visibility polytope of the viewpoint.
+        const auto recheck = [&]() -> bool
+        {
+            const bool had_committed = committed_.valid;
+            refreshCommittedSegment();
+            if (remainder.valid)
+            {
+                traj_optimizer::InheritedCorridor again;
+                std::string why_not;
+                if (!makeInheritedCorridor(observation_viewpoint, again, why_not) ||
+                    !fillCommittedSegment(std::move(again), "remainder", remainder, why_not))
+                {
+                    remainder = CommittedSegment{};
+                }
+            }
+            std::string why;
+            bool holds = true;
+            if (had_committed != committed_.valid)
+            {
+                why = "the committed segment it starts from is gone";
+                holds = false;
+            }
+            else if (path_prefix.empty() && !pathCertifiedNow(stitched, why))
+            {
+                holds = false;
+            }
+            else if (!buildVisibilityAnchorCell(observation_viewpoint, visibility_target_world, visibility_cell))
+            {
+                result.anchor_cell_unavailable = true;
+                why = "the viewpoint no longer observes its target";
+                holds = false;
+            }
+            if (holds)
+            {
+                RCLCPP_INFO(node_handle_->get_logger(),
+                            "[%.*s][Publish] The searched path still holds on the current map: optimizing once more",
+                            static_cast<int>(log_prefix.size()), log_prefix.data());
+                return true;
+            }
+            RCLCPP_WARN(node_handle_->get_logger(),
+                        "[%.*s][Publish] The searched path is no longer certified on the current map (%s): "
+                        "nothing is published, the next cycle searches again",
+                        static_cast<int>(log_prefix.size()), log_prefix.data(), why.c_str());
+            return false;
+        };
+        bool redo_used = false;
         for (const Attempt &attempt : attempts)
         {
-            // Empty when the origin is q1 itself (a remainder ends at its
-            // anchor): the corridor before q1 is then the committed segment
-            // alone, and it meets the visibility polytope directly.
-            std::vector<openvdb::Vec3d> path_in;
-            if ((attempt.origin - witness).length() > 1.0e-3)
+            bool skipped = false;  // nothing was optimized from this start
+            const auto run = [&]() -> PublishResult
             {
-                std::vector<openvdb::Vec3d> in_raw;
-                std::vector<openvdb::Vec3d> in_short;
-                std::string vis_in_reason;
-                if (!buildCertifiedAccessPath(attempt.origin, witness, in_raw, in_short,
-                                              nullptr, &vis_in_reason))
+                skipped = false;
+                if (attempt.seg != nullptr && !attempt.seg->valid)
                 {
-                    RCLCPP_INFO(node_handle_->get_logger(),
-                                "[%.*s][VisCell] no path to the viewpoint from the %s | in_reason=%s",
-                                static_cast<int>(log_prefix.size()), log_prefix.data(),
-                                attempt.seg ? attempt.seg->kind.c_str() : "lookahead", vis_in_reason.c_str());
-                    continue;
+                    skipped = true;  // gone on the current map
+                    return PublishResult();
                 }
-                path_in = withExactFront(in_short.empty() ? in_raw : in_short,
-                                         Eigen::Vector3d(attempt.origin.x(), attempt.origin.y(),
-                                                         attempt.origin.z()));
-            }
-            // In flight with no committed segment to start from: one was
-            // tried above and failed, or the braking segment could not be made.
-            if (attempt.seg == nullptr && (attempts.size() > 1 || !committed_missing_reason_.empty()))
-            {
-                warnUncommittedStart(log_prefix, remainder_reason);
-            }
-            const PublishResult vis_pub =
-                tryPublishOptimizedVisibilityStitchedTrajectory(
+                // Empty when the origin is q1 itself (a remainder ends at its
+                // anchor): the corridor before q1 is then the committed segment
+                // alone, and it meets the visibility polytope directly.
+                std::vector<openvdb::Vec3d> path_in;
+                if ((attempt.origin - witness).length() > 1.0e-3)
+                {
+                    std::vector<openvdb::Vec3d> in_raw;
+                    std::vector<openvdb::Vec3d> in_short;
+                    std::string vis_in_reason;
+                    if (!buildCertifiedAccessPath(attempt.origin, witness, in_raw, in_short,
+                                                  nullptr, &vis_in_reason))
+                    {
+                        RCLCPP_INFO(node_handle_->get_logger(),
+                                    "[%.*s][VisCell] no path to the viewpoint from the %s | in_reason=%s",
+                                    static_cast<int>(log_prefix.size()), log_prefix.data(),
+                                    attempt.seg ? attempt.seg->kind.c_str() : "lookahead", vis_in_reason.c_str());
+                        skipped = true;
+                        return PublishResult();
+                    }
+                    path_in = withExactFront(in_short.empty() ? in_raw : in_short,
+                                             Eigen::Vector3d(attempt.origin.x(), attempt.origin.y(),
+                                                             attempt.origin.z()));
+                }
+                // In flight with no committed segment to start from: one was
+                // tried above and failed, or the braking segment could not be made.
+                if (attempt.seg == nullptr && (attempts.size() > 1 || !committed_missing_reason_.empty()))
+                {
+                    warnUncommittedStart(log_prefix, remainder_reason);
+                }
+                return tryPublishOptimizedVisibilityStitchedTrajectory(
                     attempt.origin,
                     path_in,
                     visibility_cell,
@@ -7677,6 +7855,15 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
                     visibility_cell.certified_yaw,
                     preview_plan.target_yaw,
                     attempt.seg ? &attempt.seg->witness : nullptr);
+            };
+            const PublishResult vis_pub = publishWithOneRedo(run, recheck, redo_used);
+            if (vis_pub.stale)
+            {
+                // Not interpolated either: whatever is in flight stays in
+                // flight and the next cycle plans afresh.
+                result.search_stale = !result.anchor_cell_unavailable;
+                return false;
+            }
             if (vis_pub.published)
             {
                 have_visibility_opt = true;
@@ -7684,6 +7871,10 @@ bool FFAPlannerNode::executePreviewTrajectoryPlan(
                 result.trajectory_stamp = vis_pub.trajectory_stamp;
                 result.anchor_time = vis_pub.anchor_time;
                 break;
+            }
+            if (skipped)
+            {
+                continue;
             }
             if (attempt.seg != nullptr)
             {
@@ -7828,18 +8019,53 @@ FFAPlannerNode::PublishResult FFAPlannerNode::publishOptimizedPlanTrajectory(
         return result;
     }
 
+    // The certified check: the whole curve, voxel by voxel, on the map as it
+    // is now. A curve that enters an uncertified voxel is not published
+    // (traj_opt.strict_traj); the caller decides what is published instead.
+    // The head of a plan that continues the executing one is not judged
+    // again in the voxels its braking segment was kept through.
+    const scope_diag::CertCheck cc = scope_diag::checkCertified(
+        *map_manager_, plan.position_traj, total_duration, plan.corridor_snapshot.get(), 0.01, 1.1e-3,
+        plan.tolerated.empty() ? nullptr : &plan.tolerated, plan.committed_duration);
+    if (cc.verdict != scope_diag::Verdict::CLEAN && traj_optimizer_ && traj_optimizer_->rejectsUncertified())
+    {
+        const openvdb::Vec3d w = map_manager_->get_grid_transform()->indexToWorld(cc.c_first);
+        const int delta = VDBMap::FRONTIER_INFLATION_DELTA;
+        const char *when = "";
+        if (cc.verdict == scope_diag::Verdict::FLIP ||
+            (cc.verdict == scope_diag::Verdict::TOUCH && cc.snap_val <= 0))
+        {
+            when = ", certified when the corridor was built";
+        }
+        else if (cc.verdict == scope_diag::Verdict::PLANNED || cc.verdict == scope_diag::Verdict::TOUCH)
+        {
+            when = ", uncertified when the corridor was built";
+        }
+        RCLCPP_WARN(node_handle_->get_logger(),
+                    "[Publish] The optimized trajectory enters an uncertified voxel on the current map: "
+                    "t=%.2f/%.2fs at [%.2f, %.2f, %.2f] (occ %d, frontier %d%s), %.4f m outside its corridor: "
+                    "not published",
+                    cc.t_first, total_duration, w.x(), w.y(), w.z(), cc.now_val % delta, cc.now_val / delta, when,
+                    cc.corridor_excess);
+        clearOptimizedTrajectoryVis();
+        clearSfcDebugVis();
+        result.rejected = true;
+        return result;
+    }
     if (plan.corridor_snapshot)
     {
-        const scope_diag::CertCheck cc = scope_diag::checkCertified(
-            *map_manager_, plan.position_traj, total_duration, plan.corridor_snapshot.get());
+        const std::string tolerated_note =
+            cc.tolerated_voxels > 0
+                ? " | " + std::to_string(cc.tolerated_voxels) + " voxel(s) of the kept braking segment not judged"
+                : std::string();
         ++cert_diag_counts_[static_cast<int>(cc.verdict)];
         if (cc.verdict == scope_diag::Verdict::CLEAN)
         {
             RCLCPP_INFO(node_handle_->get_logger(),
-                        "[CertDiag] CLEAN T=%.2fs start_margin=%d | totals clean=%d flip=%d planned=%d outside=%d touch=%d",
+                        "[CertDiag] CLEAN T=%.2fs start_margin=%d | totals clean=%d flip=%d planned=%d outside=%d touch=%d%s",
                         total_duration, cc.start_margin_voxels,
                         cert_diag_counts_[0], cert_diag_counts_[1], cert_diag_counts_[2], cert_diag_counts_[3],
-                        cert_diag_counts_[4]);
+                        cert_diag_counts_[4], tolerated_note.c_str());
         }
         else
         {
@@ -8002,10 +8228,19 @@ FFAPlannerNode::PublishResult FFAPlannerNode::interpolateAndPublishTrajectory(
     allow_optimization = optimization_wanted;
     if (allow_optimization)
     {
-        PublishResult opt_result = tryPublishOptimizedTrajectory(waypoints_in, start_yaw, final_yaw);
+        PublishResult opt_result =
+            tryPublishOptimizedTrajectory(waypoints_in, start_yaw, final_yaw, verify_certified);
         if (opt_result.published)
         {
             return opt_result;
+        }
+        if (opt_result.stale)
+        {
+            // The path this cycle searched no longer holds: not interpolated
+            // either. Whatever is in flight stays in flight.
+            clearOptimizedTrajectoryVis();
+            clearSfcDebugVis();
+            return result;
         }
         RCLCPP_WARN(node_handle_->get_logger(),
                     "[Publish] No optimized trajectory for a path of %zu points%s; publishing it interpolated "

@@ -170,6 +170,9 @@ private:
         // The visibility cell of a promoted anchor could not be built: the
         // anchor no longer observes its clear point. Nothing was published.
         bool anchor_cell_unavailable = false;
+        // The searched path is no longer certified on the current map.
+        // Nothing was published.
+        bool search_stale = false;
     };
 
     // Bookkeeping returned by every publish function (optimizer-based and
@@ -186,6 +189,14 @@ private:
         builtin_interfaces::msg::Time trajectory_stamp;
         double total_duration = 0.0;
         double anchor_time = -1.0;
+        // Not published because the current map does not certify it: an
+        // optimized curve that enters an uncertified voxel, or a committed
+        // segment the map changed under.
+        bool rejected = false;
+        // Not published, and nothing is to be published from this search:
+        // its path is no longer certified on the current map. The next cycle
+        // searches again.
+        bool stale = false;
     };
 
     // Snapshot of the most recently published MultiDOFJointTrajectory.
@@ -841,9 +852,13 @@ private:
     void clearSfcDebugVis();
     traj_optimizer::BoundaryState makeOptimizerStartBoundaryState(
         const openvdb::Vec3d &start_pos) const;
+    // `verify_certified` as in interpolateAndPublishTrajectory. A curve
+    // refused by the certified check is optimized once more on the current
+    // map if the path still holds; `stale` in the result when it does not.
     PublishResult tryPublishOptimizedTrajectory(const std::vector<openvdb::Vec3d> &waypoints,
                                                 double start_yaw,
-                                                double final_yaw);
+                                                double final_yaw,
+                                                bool verify_certified = true);
     // Through the visibility polytope of the viewpoint where path_in ends
     // and path_out starts. path_in may be empty when start_point is that
     // viewpoint.
@@ -1176,7 +1191,8 @@ private:
                                           double start_yaw,
                                           const char *log_prefix,
                                           bool inherit_corridor = false,
-                                          bool *anchor_cell_unavailable = nullptr);
+                                          bool *anchor_cell_unavailable = nullptr,
+                                          bool *search_stale = nullptr);
     void promotePreviewAnchorWithoutExtension(SubgoalNode &leaf,
                                               VisLayer layer,
                                               const openvdb::Vec3d &promoted_anchor,
