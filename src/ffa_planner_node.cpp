@@ -168,6 +168,8 @@ void FFAPlannerNode::initialize()
     gp.lambda_heu = global_astar_lambda_heu_;
     global_astar_.initialize(map_manager_, gp);
     subgoal_guidance_astar_.initialize(map_manager_, gp);
+    global_astar_.setReverseRefutation(guidance_reverse_refute_ratio_);
+    subgoal_guidance_astar_.setReverseRefutation(guidance_reverse_refute_ratio_);
     // The guidance A*s run with an unlimited budget by design (exhaustion of
     // G_opt is the machine-checkable infeasibility certificate), so a sealed
     // target means a multi-second flood: report progress + a decimated
@@ -487,6 +489,7 @@ void FFAPlannerNode::setup_parameters()
     param_set("global_astar_allocate_num", 300000000, global_astar_allocate_num_);
     param_set("global_astar_max_search_time", 0.0, global_astar_max_search_time_);
     param_set("global_astar_lambda_heu", 1.0, global_astar_lambda_heu_);
+    param_set("guidance_reverse_refute_ratio", 4, guidance_reverse_refute_ratio_);
     param_set("clearance_soft_cost_multiplier", 1.0, clearance_soft_cost_multiplier_);
     param_set("inflation_escape_max_steps", 3, inflation_escape_max_steps_);
 

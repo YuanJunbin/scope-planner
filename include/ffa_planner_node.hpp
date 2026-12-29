@@ -537,6 +537,10 @@ private:
     // segment); `why_not` then says which.
     bool publishBrakeToRest(std::string &why_not);
     double global_astar_lambda_heu_ = 1.0;
+    // Guidance searches (root and subgoal) also search back from the goal,
+    // one expansion per this many forward ones; the goal side running empty
+    // is a proof of "no path" (astar_vdb.hpp). 0 disables.
+    int guidance_reverse_refute_ratio_ = 4;
     double clearance_soft_cost_multiplier_ = 1.0;
 
     int fov_astar_allocate_num_ = 500000;

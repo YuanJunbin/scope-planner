@@ -92,6 +92,8 @@ void Astar::reset()
     expansions_ = 0;
     cutoff_cost_estimate_ = 0.0;
     last_failure_reason_ = SearchFailureReason::NONE;
+    reverse_reach_.reset();
+    refuted_from_goal_ = false;
 }
 
 void Astar::setExtraBlockedVoxels(const std::unordered_set<openvdb::Coord, CoordHash> &blocked)
@@ -310,6 +312,20 @@ int Astar::search(const openvdb::Coord &start_ijk,
     std::shared_lock<std::shared_mutex> map_lock(map_manager_->get_map_mutex());
     openvdb::Int32Grid::ConstAccessor inf_acc = map_manager_->get_inflated_accessor();
 
+    // Reverse refutation (see setReverseRefutation).
+    const auto reverse_blocked = [&](const openvdb::Coord &c)
+    {
+        int inflate_val = 0;
+        const bool is_active = map_manager_->query_is_inflated_at_index(c, inflate_val, inf_acc);
+        return isBlocked(c, inflate_val, is_active);
+    };
+    bool reverse_active = reverse_ratio_ > 0 && !(start_ijk == end_ijk);
+    int reverse_credit = 0;
+    if (reverse_active)
+    {
+        reverse_reach_.begin(start_ijk, end_ijk, reverse_blocked);
+    }
+
     const auto t0 = Clock::now();
     const auto progress_period =
         std::chrono::duration_cast<Clock::duration>(Seconds(progress_interval_s_));
@@ -453,6 +469,29 @@ int Astar::search(const openvdb::Coord &start_ijk,
                         }
                     }
                 }
+            }
+        }
+
+        if (reverse_active && ++reverse_credit >= reverse_ratio_)
+        {
+            reverse_credit = 0;
+            const ffa::ReverseReach::Step step = reverse_reach_.expandOne(reverse_blocked);
+            if (step == ffa::ReverseReach::Step::EXHAUSTED)
+            {
+                std::cerr << "[AstarVDB] goal side closed: the " << reverse_reach_.reached()
+                          << " voxels the goal can be reached from do not include the start ("
+                          << reverse_reach_.expansions() << " reverse expansions, " << expansions_
+                          << " forward). start=[" << start_ijk.x() << "," << start_ijk.y() << ","
+                          << start_ijk.z() << "] goal=[" << end_ijk.x() << "," << end_ijk.y() << ","
+                          << end_ijk.z() << "]" << std::endl;
+                refuted_from_goal_ = true;
+                last_failure_reason_ = SearchFailureReason::OPEN_SET_EMPTY;
+                return PATH_NOT_FOUND;
+            }
+            if (step == ffa::ReverseReach::Step::REACHED_START)
+            {
+                // A path exists; the forward search will find it.
+                reverse_active = false;
             }
         }
     }

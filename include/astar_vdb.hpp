@@ -15,6 +15,7 @@
 // and the open heap store indices, never pointers, so the arena may grow on
 // demand without invalidating anything.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +33,7 @@
 #include <vdb_edt/vdbmap.h>
 
 #include "coord_hash.hpp"
+#include "reverse_reach.hpp"
 
 // Search configuration. Field names double as the YAML parameter names in
 // the planner configs (<prefix>_astar_allocate_num, ...).
@@ -81,6 +83,23 @@ public:
     // Runs a fresh search. Returns PATH_FOUND or PATH_NOT_FOUND; on failure
     // getLastFailureReasonString() says why.
     int search(const openvdb::Coord &start_pt, const openvdb::Coord &end_pt);
+
+    // Reverse refutation, for the single-goal guidance searches. With
+    // forward_per_reverse = k > 0, search() also grows the set of voxels the
+    // goal can be reached from (reverse_reach.hpp), one expansion for every k
+    // of its own. That set running empty ends the search as OPEN_SET_EMPTY:
+    // no path exists, even while the forward open set would never run empty
+    // because the start can leave the observed region. The path, when there
+    // is one, is the forward search's alone. 0 disables. Needs the base
+    // isGoal (one target voxel) and an isBlocked that depends on the voxel
+    // only.
+    void setReverseRefutation(int forward_per_reverse)
+    {
+        reverse_ratio_ = std::max(forward_per_reverse, 0);
+    }
+    // True if the last search ended because the reverse set ran empty.
+    bool lastSearchRefutedFromGoal() const { return refuted_from_goal_; }
+    int getLastReverseExpansions() const { return reverse_reach_.expansions(); }
 
     std::vector<openvdb::Vec3d> getPathAstar();
     std::vector<openvdb::Coord> getVisited() const;
@@ -187,6 +206,10 @@ private:
     std::unordered_map<openvdb::Coord, int, CoordHash> frontier_by_coord_; // open set: coord -> arena index
     std::unordered_set<openvdb::Coord, CoordHash> expanded_;               // closed set (also holds blocked voxels)
     std::unordered_set<openvdb::Coord, CoordHash> extra_blocked_voxels_;
+
+    ffa::ReverseReach reverse_reach_;
+    int reverse_ratio_ = 0;
+    bool refuted_from_goal_ = false;
 
     int node_cap_ = 0;
     int expansions_ = 0;
