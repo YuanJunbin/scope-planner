@@ -192,20 +192,22 @@
     traj_opt.max_yaw_rate: 1.0
     traj_opt.penalty_yaw_rate: 1.0e+4
     traj_opt.init_alloc_speed_ratio: 1.0
-    traj_opt.init_max_acc: 3.0
+    traj_opt.init_max_acc: 2.0
     traj_opt.init_time_margin: 1.0
     # Braking head inherited when a replan leaves a plan in flight:
     # deceleration bound (m/s^2), time margin, at-rest speed (m/s).
-    traj_opt.brake_acc: 3.0
+    traj_opt.brake_acc: 2.0
     traj_opt.brake_time_margin: 1.2
     traj_opt.brake_min_speed: 0.05
     traj_opt.visibility_min_pieces: 2
 
     traj_opt.max_vel: 1.0
     traj_opt.max_body_rate: 2.1
-    traj_opt.max_tilt: 1.05
-    traj_opt.min_thrust: 2.0
-    traj_opt.max_thrust: 12.0
+    # Tilt and thrust bounds matched to what the vehicle's velocity controller follows: about
+    # 2 m/s^2 horizontally (g * tan(max_tilt)) and vertically (thrust / vehicle_mass - gravity).
+    traj_opt.max_tilt: 0.20
+    traj_opt.min_thrust: 4.76
+    traj_opt.max_thrust: 7.20
 
     traj_opt.vehicle_mass: 0.61
     traj_opt.gravity: 9.8

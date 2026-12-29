@@ -7,31 +7,39 @@
     <node pkg="pid_path_tracker" exec="pid_path_tracker_cmd_vel" name="pid_path_tracker" output="screen">
       <param name="target_frame" value="base_link" />
 
-      <param name="x_p"         value="2.0" />
+      <!-- Per axis: p on the position error, d on (reference velocity - measured velocity), ff on the
+           reference velocity, acc_ff (s) on the reference acceleration = the response time of the
+           vehicle's velocity loop (simulated rmf_owl: 1/1.55 s horizontally, 1/1.40 s vertically,
+           from velocity step tests), min/max = bounds of the velocity command (m/s). -->
+
+      <param name="x_p"         value="3.0" />
       <param name="x_i"         value="0.0" />
-      <param name="x_d"         value="1.0" />
+      <param name="x_d"         value="1.5" />
       <param name="x_ff"        value="1.0" />
+      <param name="x_acc_ff"    value="0.645" />
       <param name="x_d_alpha"   value="0.0" />
-      <param name="x_min"       value="-2.0" />
-      <param name="x_max"       value="2.0" />
+      <param name="x_min"       value="-4.0" />
+      <param name="x_max"       value="4.0" />
       <param name="x_constant"  value="0.0" />
       
-      <param name="y_p"         value="2.0" />
+      <param name="y_p"         value="3.0" />
       <param name="y_i"         value="0.0" />
-      <param name="y_d"         value="1.0" />
+      <param name="y_d"         value="1.5" />
       <param name="y_ff"        value="1.0" />
+      <param name="y_acc_ff"    value="0.645" />
       <param name="y_d_alpha"   value="0.0" />
-      <param name="y_min"       value="-2.0" />
-      <param name="y_max"       value="2.0" />
+      <param name="y_min"       value="-4.0" />
+      <param name="y_max"       value="4.0" />
       <param name="y_constant"  value="0.0" />
       
-      <param name="z_p"         value="2.0" />
+      <param name="z_p"         value="3.0" />
       <param name="z_i"         value="0.0" />
-      <param name="z_d"         value="1.0" />
+      <param name="z_d"         value="1.5" />
       <param name="z_ff"        value="1.0" />
+      <param name="z_acc_ff"    value="0.714" />
       <param name="z_d_alpha"   value="0.0" />
-      <param name="z_min"       value="-2.0" />
-      <param name="z_max"       value="2.0" />
+      <param name="z_min"       value="-4.0" />
+      <param name="z_max"       value="4.0" />
       <param name="z_constant"  value="0.0" />
       
       <!-- remap glue to AirStack -->
