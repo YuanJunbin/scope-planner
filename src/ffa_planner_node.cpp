@@ -1869,15 +1869,33 @@ void FFAPlannerNode::localTimerCallback()
             !leaf->at_viewpoint_for_anchor)
         {
             const Eigen::Vector3d leaf_goal(leaf->goal_pos.x(), leaf->goal_pos.y(), leaf->goal_pos.z());
-            if ((robot_pos - leaf_goal).norm() < viewpoint_reach_tol_ &&
-                (plan_start_pos - leaf_goal).norm() < viewpoint_reach_tol_)
+            // Within the arrival tolerance the robot may still stand in a
+            // voxel next to the goal. It has arrived only if the last step
+            // onto the goal is certified now; a goal that is not (a viewpoint
+            // the child is still clearing its way to) is left to the node's
+            // own guidance below, which clears it or finds it unreachable.
+            const std::vector<openvdb::Vec3d> turn_path = {
+                openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z()),
+                leaf->goal_pos};
+            std::string not_certified_why;
+            const bool within_tol = (robot_pos - leaf_goal).norm() < viewpoint_reach_tol_ &&
+                                    (plan_start_pos - leaf_goal).norm() < viewpoint_reach_tol_;
+            if (within_tol && !pathCertifiedNow(turn_path, not_certified_why))
+            {
+                RCLCPP_INFO_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 2000,
+                                     "[Subgoal] Node %llu: the robot is %.2f m from its goal [%.2f, %.2f, %.2f] "
+                                     "but the step onto it is not certified (%s): not arrived, the node goes "
+                                     "on with its guidance",
+                                     static_cast<unsigned long long>(leaf->node_id),
+                                     (robot_pos - leaf_goal).norm(),
+                                     leaf->goal_pos.x(), leaf->goal_pos.y(), leaf->goal_pos.z(),
+                                     not_certified_why.c_str());
+            }
+            else if (within_tol)
             {
                 const double yaw_err = wrapToPi(robot_yaw - leaf->goal_yaw);
                 if (std::fabs(yaw_err) > yaw_reach_tol_)
                 {
-                    const std::vector<openvdb::Vec3d> turn_path = {
-                        openvdb::Vec3d(plan_start_pos.x(), plan_start_pos.y(), plan_start_pos.z()),
-                        leaf->goal_pos};
                     if (!interpolateAndPublishTrajectory(turn_path, plan_start_yaw, leaf->goal_yaw).published)
                     {
                         RCLCPP_WARN_THROTTLE(node_handle_->get_logger(), *node_handle_->get_clock(), 2000,
